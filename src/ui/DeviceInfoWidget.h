@@ -30,12 +30,16 @@ public:
     struct DriveInfo {
         QString letter;
         QString name;
+        QString typeText;
         quint64 totalBytes{0};
         quint64 freeBytes{0};
         bool    isRam{false};
+        int     batteryStatus{-1};
+        QString batteryStatusText;
     };
 
     struct DeviceData {
+        bool    isSibo{false};
         QString machineName;
         QString machineType;
         QString romVersion;

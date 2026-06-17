@@ -36,6 +36,9 @@ void LogBridge::install()
     setvbuf(stderr, nullptr, _IONBF, 0);
 
     m_installed = true;
+
+    const QString ts = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
+    emit lineReady(QStringLiteral("%1 [system] Log capture installed").arg(ts));
 #endif
 }
 
@@ -62,16 +65,33 @@ void LogBridge::drainFd(int fd, QByteArray &pending, const QString &prefix)
 
     pending.append(buffer, int(n));
 
-    int newline = pending.indexOf('\n');
-    while (newline >= 0) {
-        const QByteArray line = pending.left(newline);
-        pending.remove(0, newline + 1);
+    while (true) {
+        const int nl = pending.indexOf('\n');
+        const int cr = pending.indexOf('\r');
+        int eol = -1;
+        if (nl >= 0 && cr >= 0) {
+            eol = qMin(nl, cr);
+        } else if (nl >= 0) {
+            eol = nl;
+        } else if (cr >= 0) {
+            eol = cr;
+        }
+        if (eol < 0) break;
+
+        const QByteArray line = pending.left(eol);
+        pending.remove(0, eol + 1);
 
         const QString ts = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
         emit lineReady(QStringLiteral("%1 %2 %3")
                            .arg(ts, prefix, QString::fromLocal8Bit(line)));
+    }
 
-        newline = pending.indexOf('\n');
+    // Some libraries flush without newline; show what we have instead of hiding it.
+    if (!pending.isEmpty() && n < static_cast<ssize_t>(sizeof(buffer))) {
+        const QString ts = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
+        emit lineReady(QStringLiteral("%1 %2 %3")
+                           .arg(ts, prefix, QString::fromLocal8Bit(pending)));
+        pending.clear();
     }
 #endif
 }

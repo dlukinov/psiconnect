@@ -38,7 +38,8 @@ Drive::Drive(MediaType mediaType,
              uint64_t size,
              uint64_t space,
              char driveLetter,
-             std::string name)
+             std::string name,
+             int batteryStatus)
 : mediaType_(mediaType)
 , driveAttributes_(driveAttributes)
 , mediaAttributes_(mediaAttributes)
@@ -46,7 +47,8 @@ Drive::Drive(MediaType mediaType,
 , size_(size)
 , space_(space)
 , driveLetter_(driveLetter)
-, name_(name) {
+, name_(name)
+, batteryStatus_(batteryStatus) {
 }
 
 void Drive::setMediaType(MediaType type) {
@@ -116,4 +118,12 @@ std::string Drive::getPath() const {
     path += driveLetter_;
     path += ":\\";
     return path;
+}
+
+int Drive::getBatteryStatus() const {
+    return batteryStatus_;
+}
+
+void Drive::setBatteryStatus(int status) {
+    batteryStatus_ = status;
 }

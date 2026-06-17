@@ -30,6 +30,8 @@
 #include "tcpsocket.h"
 
 #include <algorithm>
+#include <cstring>
+#include <iomanip>
 #include <ios>
 #include <iostream>
 #include <fstream>
@@ -308,6 +310,8 @@ Enum<RFSV::errs> RFSV16::dircount(const char * const name, uint32_t &count) {
     return res;
 }
 
+static const char *siboBatteryStatusText(int status);
+
 Enum<RFSV::errs> RFSV16::devlist(uint32_t &devbits) {
     Enum<RFSV::errs> res;
     uint32_t fileHandle;
@@ -349,6 +353,10 @@ Enum<RFSV::errs> RFSV16::devlist(uint32_t &devbits) {
         res = getResponse(a);
         if (res)
             break;
+
+           cerr << "RFSV16::devlist FDEVICEREAD list-entry payload len=" << a.getLen()
+               << " raw=" << a << endl;
+
         uint16_t version = a.getWord(0);
         if ((version < 1) || (version > 2)) {
             cerr << "devlist: not version 1 or 2" << endl;
@@ -356,6 +364,9 @@ Enum<RFSV::errs> RFSV16::devlist(uint32_t &devbits) {
             return E_PSI_GEN_FAIL;
         }
         char drive = a.getByte(64);
+        cerr << "RFSV16::devlist discovered drive " << drive
+             << " via FDEVICEREAD list entry" << endl;
+
         if (drive >= 'A' && drive <= 'Z') {
             int shift = (drive - 'A');
             devbits |= static_cast<long>(1 << shift);
@@ -380,6 +391,17 @@ static int sibo_dattr[] = {
     7, // ROM
     7, // write-protected == ROM ?
 };
+
+static const char *siboBatteryStatusText(int status) {
+    switch (status) {
+    case 0: return "Dead";
+    case 1: return "Very low";
+    case 2: return "Low";
+    case 3: return "Good";
+    case RFSV::E_PSI_GEN_NSUP: return "Not supported";
+    default: return "Unknown";
+    }
+}
 
 Enum<RFSV::errs> RFSV16::devinfo(const char drive, Drive &dinfo) {
     BufferStore a;
@@ -408,6 +430,8 @@ Enum<RFSV::errs> RFSV16::devinfo(const char drive, Drive &dinfo) {
     a.addByte(':');
     a.addByte('\\');
     a.addByte(0x00);
+    cerr << "RFSV16::devinfo " << static_cast<char>(toupper(drive))
+         << ": STATUSDEVICE request=" << a << endl;
     if (!sendCommand(SIBO_STATUSDEVICE, a)) {
         return E_PSI_FILE_DISC;
     }
@@ -415,8 +439,11 @@ Enum<RFSV::errs> RFSV16::devinfo(const char drive, Drive &dinfo) {
         return res;
     }
 
-    int attr = a.getWord(2);
-    attr = sibo_dattr[a.getWord(2) & 0xff];
+    cerr << "RFSV16::devinfo " << static_cast<char>(toupper(drive))
+         << ": STATUSDEVICE payload len=" << a.getLen() << " raw=" << a << endl;
+
+    const uint16_t rawMediaType = a.getWord(2) & 0xff;
+    int attr = sibo_dattr[rawMediaType];
     dinfo.setMediaType(static_cast<MediaType>(attr));
 
     attr = a.getWord(2);
@@ -436,7 +463,29 @@ Enum<RFSV::errs> RFSV16::devinfo(const char drive, Drive &dinfo) {
     dinfo.setSize(a.getDWord(6), 0);
     dinfo.setSpace(a.getDWord(10), 0);
 
-    dinfo.setName(toupper(drive), a.getString(14));
+    const char *volumeName = a.getString(14);
+    dinfo.setName(toupper(drive), volumeName);
+
+    // SIBO_STATUSDEVICE layout ends with: Battery status (2 bytes) + Reserved (16 bytes).
+    // Use trailing fixed-position parsing to avoid dependence on volume-name termination.
+    if (a.getLen() >= 18) {
+        const uint32_t batteryOffset = static_cast<uint32_t>(a.getLen() - 18);
+           const uint16_t batteryWord = a.getWord(batteryOffset);
+           const int16_t batterySigned = static_cast<int16_t>(batteryWord);
+           const int battery = static_cast<int>(batterySigned);
+        dinfo.setBatteryStatus(battery);
+        const uint32_t cstrBatteryOffset = 14 + static_cast<uint32_t>(std::strlen(volumeName)) + 1;
+        cerr << "RFSV16::devinfo " << static_cast<char>(toupper(drive))
+             << ": volume='" << volumeName << "' batteryOffset=" << batteryOffset
+               << " batteryStatusSigned=" << battery
+               << " batteryStatusRaw=0x" << hex << setw(4) << setfill('0') << batteryWord << dec
+               << " (" << siboBatteryStatusText(battery) << ")"
+             << " (cstringOffset=" << cstrBatteryOffset << ")" << endl;
+    } else {
+        cerr << "RFSV16::devinfo " << static_cast<char>(toupper(drive))
+             << ": volume='" << volumeName << "' payload too short for battery field (len="
+             << a.getLen() << ")" << endl;
+    }
 
     return res;
 }

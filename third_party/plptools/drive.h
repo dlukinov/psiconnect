@@ -53,6 +53,14 @@ class Drive {
     friend class RFSV16;
 
 public:
+    enum BatteryStatus {
+        kBatteryUnknown = -1,
+        kBatteryDead = 0,
+        kBatteryVeryLow = 1,
+        kBatteryLow = 2,
+        kBatteryGood = 3,
+    };
+
     /**
     * Default constructor.
     */
@@ -65,7 +73,8 @@ public:
           uint64_t size,
           uint64_t space,
           char driveLetter,
-          std::string name);
+          std::string name,
+          int batteryStatus = kBatteryUnknown);
 
     /**
     * Copy constructor.
@@ -173,6 +182,16 @@ public:
     char getDriveLetter() const;
 
     /**
+    * Retrieve the battery status associated with this drive.
+    *
+    * For SIBO devices, this comes from RFSV16_FDEVICEREAD and may be used
+    * to represent machine battery state for RAM drive M:.
+    *
+    * @returns One of BatteryStatus values, or kBatteryUnknown if unavailable.
+    */
+    int getBatteryStatus() const;
+
+    /**
     * Get the file system path given by the current drive.
     *
     * @return the full path of the current drive (e.g., "C:\\" for the drive "C").
@@ -187,6 +206,7 @@ private:
     void setSize(uint32_t sizeLo, uint32_t sizeHi);
     void setSpace(uint32_t spaceLo, uint32_t spaceHi);
     void setName(char drive, const char * const volname);
+    void setBatteryStatus(int status);
 
     MediaType mediaType_;
     uint32_t driveAttributes_;
@@ -196,4 +216,5 @@ private:
     uint64_t space_;
     char driveLetter_;
     std::string name_;
+    int batteryStatus_{kBatteryUnknown};
 };

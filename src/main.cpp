@@ -1,6 +1,7 @@
 #include <QApplication>
 #include <QSocketNotifier>
 #include <QStyleFactory>
+#include <cstdio>
 #include "ui/MainWindow.h"
 #include "core/LogBridge.h"
 
@@ -41,6 +42,7 @@ int main(int argc, char *argv[])
     QApplication app(argc, argv);
 
     LogBridge::instance()->install();
+        std::fprintf(stderr, "PsiConnect startup: log bridge active\n");
 
     app.setApplicationName(QStringLiteral("PsiConnect"));
     app.setApplicationDisplayName(QStringLiteral("PsiConnect"));

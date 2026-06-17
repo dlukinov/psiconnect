@@ -166,11 +166,14 @@ void DeviceInfoWidget::populate(const DeviceData &d)
         m_mainBattBar->setVisible(false);
     }
 
-    // Backup battery
-    m_backupBattLabel->setText(d.backupBattery.statusText.isEmpty() ? tr("Unknown") : d.backupBattery.statusText);
-
-    // External power
-    m_powerLabel->setText(d.mainBattery.externalPower ? tr("Yes") : tr("No"));
+    // Backup battery / external power are not reported on SIBO.
+    if (d.isSibo) {
+        m_backupBattLabel->setText(tr("Not available on SIBO"));
+        m_powerLabel->setText(tr("Not reported"));
+    } else {
+        m_backupBattLabel->setText(d.backupBattery.statusText.isEmpty() ? tr("Unknown") : d.backupBattery.statusText);
+        m_powerLabel->setText(d.mainBattery.externalPower ? tr("Yes") : tr("No"));
+    }
 
     // Drives
     if (d.drives.isEmpty()) {
@@ -182,13 +185,25 @@ void DeviceInfoWidget::populate(const DeviceData &d)
                                  ? drv.totalBytes - drv.freeBytes : 0;
             const int pct = drv.totalBytes > 0
                             ? static_cast<int>(used * 100 / drv.totalBytes) : 0;
+            const bool showDriveBattery = d.isSibo ? drv.isRam : !drv.batteryStatusText.isEmpty();
+              const QString typeText = drv.typeText.isEmpty() ? tr("Unknown") : drv.typeText;
+
             html += QStringLiteral(
-                "<b>%1:</b> %2 &nbsp; %3 free / %4 total &nbsp; <small>(%5%)</small><br>")
+                 "<b>%1:</b> %2 &nbsp; <small>[%6]</small> &nbsp; %3 free / %4 total &nbsp; <small>(%5%)</small><br>")
                 .arg(drv.letter,
                      drv.name.isEmpty() ? (drv.isRam ? tr("RAM disk") : tr("Storage")) : drv.name,
                      fmtBytes(drv.freeBytes),
-                     fmtBytes(drv.totalBytes))
+                     fmtBytes(drv.totalBytes),
+                     typeText)
                 .arg(pct);
+
+            if (showDriveBattery) {
+                const QString status = drv.batteryStatusText.isEmpty()
+                    ? tr("Unknown")
+                    : drv.batteryStatusText;
+                html += QStringLiteral("<small>&nbsp;&nbsp;Battery: %1</small><br>")
+                        .arg(status);
+            }
         }
         m_drivesLabel->setText(html);
     }

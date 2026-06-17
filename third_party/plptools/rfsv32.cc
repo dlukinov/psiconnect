@@ -369,6 +369,7 @@ Enum<RFSV::errs> RFSV32::devinfo(const char drive, Drive &dinfo) {
     res = getResponse(a);
     if (res == E_PSI_GEN_NONE) {
         dinfo.setMediaType(static_cast<MediaType>(a.getDWord(0)));
+        dinfo.setBatteryStatus(static_cast<int>(a.getDWord(4)));
         dinfo.setDriveAttributes(a.getDWord(8));
         dinfo.setMediaAttributes(a.getDWord(12));
         dinfo.setUID(a.getDWord(16));

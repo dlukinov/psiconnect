@@ -411,6 +411,9 @@ static QString battStateStr(int s)
     case RPCS::PSI_BATT_LOW:     return QObject::tr("Low");
     case RPCS::PSI_BATT_VERYLOW: return QObject::tr("Very Low");
     case RPCS::PSI_BATT_DEAD:    return QObject::tr("Dead");
+    case RFSV::E_PSI_GEN_NSUP:   return QObject::tr("Not supported");
+    case RFSV::E_PSI_FILE_DEVICE:return QObject::tr("Device error");
+    case RFSV::E_PSI_FILE_NOTREADY: return QObject::tr("Not ready");
     default:                     return QObject::tr("Unknown");
     }
 }
@@ -419,6 +422,27 @@ static int battPercent(unsigned long voltage, unsigned long maxVoltage)
 {
     if (maxVoltage == 0) return -1;
     return qBound(0, static_cast<int>(voltage * 100 / maxVoltage), 100);
+}
+
+static bool isRealBatteryState(int s)
+{
+    return s >= RPCS::PSI_BATT_DEAD && s <= RPCS::PSI_BATT_GOOD;
+}
+
+static QString mediaTypeStr(MediaType t)
+{
+    switch (t) {
+    case MediaType::kNotPresent: return QObject::tr("Not present");
+    case MediaType::kUnknown: return QObject::tr("Unknown");
+    case MediaType::kFloppy: return QObject::tr("Floppy");
+    case MediaType::kDisk: return QObject::tr("Disk");
+    case MediaType::kCompactDisc: return QObject::tr("CD-ROM");
+    case MediaType::kRAM: return QObject::tr("RAM");
+    case MediaType::kFlashDisk: return QObject::tr("Flash");
+    case MediaType::kROM: return QObject::tr("ROM");
+    case MediaType::kRemote: return QObject::tr("Remote");
+    default: return QObject::tr("Unknown");
+    }
 }
 
 void DashboardWidget::fetchDeviceInfo()
@@ -433,15 +457,29 @@ void DashboardWidget::fetchDeviceInfo()
     RFSV *fs  = conn->rfsvHandle();
     if (!fs) return;
 
-    QFuture<DeviceInfoWidget::DeviceData> fut = QtConcurrent::run([rpc, fs]() {
+    PsionPlatform expectedPlatform = PsionPlatform::Unknown;
+    if (auto *profile = m_connectionManager->activeProfile()) {
+        expectedPlatform = profile->platform();
+    } else if (auto *profile = selectedProfile()) {
+        expectedPlatform = profile->platform();
+    }
+
+    QFuture<DeviceInfoWidget::DeviceData> fut = QtConcurrent::run([rpc, fs, expectedPlatform]() {
         DeviceInfoWidget::DeviceData d;
 
-        // ── Machine info (EPOC/RPCS32 only; SIBO returns E_PSI_NOT_SIBO) ─────
+        // ── Machine info (EPOC only; SIBO does not support NCP_GET_MACHINE_INFO) ──
         RPCS::machineInfo mi{};
-        const bool hasMachineInfo = rpc
-            && (rpc->getMachineInfo(mi) == RFSV::E_PSI_GEN_NONE);
+        Enum<RFSV::errs> machineInfoResult = RFSV::E_PSI_GEN_FAIL;
+        if (rpc && expectedPlatform != PsionPlatform::SIBO) {
+            machineInfoResult = rpc->getMachineInfo(mi);
+        }
+        const bool hasMachineInfo = (machineInfoResult == RFSV::E_PSI_GEN_NONE);
+        d.isSibo = (expectedPlatform == PsionPlatform::SIBO)
+                   || (machineInfoResult == RFSV::E_PSI_NOT_SIBO)
+                   || (!hasMachineInfo && expectedPlatform == PsionPlatform::Unknown);
 
         if (hasMachineInfo) {
+            d.isSibo = false;
             d.machineName = QString::fromLatin1(mi.machineName);
             d.machineType = QString::fromStdString(mi.machineType.toString());
             d.romVersion  = QStringLiteral("%1.%2 (build %3)")
@@ -460,9 +498,11 @@ void DashboardWidget::fetchDeviceInfo()
             d.backupBattery.percent     = battPercent(mi.backupBatteryVoltage,
                                                       mi.backupBatteryMaxVoltage);
         } else {
-            // SIBO/Series 3 — basic identification only
-            d.machineType = QObject::tr("SIBO device");
-            d.machineName = QObject::tr("(detailed info not available on SIBO)");
+            // SIBO/Series 3 and unknown targets.
+            d.machineType = d.isSibo ? QObject::tr("SIBO device") : QObject::tr("Unknown device");
+            d.machineName = d.isSibo
+                ? QObject::tr("(machine-wide info unavailable on SIBO)")
+                : QObject::tr("(machine info unavailable)");
             d.romVersion  = QObject::tr("Unavailable");
             d.mainBattery.statusText = QObject::tr("Unknown");
             d.backupBattery.statusText = QObject::tr("Unknown");
@@ -475,9 +515,14 @@ void DashboardWidget::fetchDeviceInfo()
                 DeviceInfoWidget::DriveInfo di;
                 di.letter     = QString(QLatin1Char(drv.getDriveLetter()));
                 di.name       = QString::fromStdString(drv.getName());
+                di.typeText   = mediaTypeStr(drv.getMediaType());
                 di.totalBytes = drv.getSize();
                 di.freeBytes  = drv.getSpace();
                 di.isRam      = (drv.getMediaType() == MediaType::kRAM);
+                di.batteryStatus = drv.getBatteryStatus();
+                if (drv.getBatteryStatus() != Drive::kBatteryUnknown) {
+                    di.batteryStatusText = battStateStr(drv.getBatteryStatus());
+                }
                 d.drives.append(di);
             }
         } else {
@@ -492,39 +537,107 @@ void DashboardWidget::fetchDeviceInfo()
                     DeviceInfoWidget::DriveInfo di;
                     di.letter     = QString(QLatin1Char(letter));
                     di.name       = QString::fromStdString(drv.getName());
+                    di.typeText   = mediaTypeStr(drv.getMediaType());
                     di.totalBytes = drv.getSize();
                     di.freeBytes  = drv.getSpace();
                     di.isRam      = (drv.getMediaType() == MediaType::kRAM);
+                    di.batteryStatus = drv.getBatteryStatus();
+                    if (drv.getBatteryStatus() != Drive::kBatteryUnknown) {
+                        di.batteryStatusText = battStateStr(drv.getBatteryStatus());
+                    }
                     d.drives.append(di);
                 }
             }
         }
 
-        // Psion devices use shared RAM and RAM-drive semantics; drive M:
-        // is the best practical source for "RAM" usage in the dashboard.
-        // Prefer M:, otherwise fall back to any drive reported as RAM media.
-        DeviceInfoWidget::DriveInfo ramDrive;
-        bool haveRamDrive = false;
-        for (const auto &drv : d.drives) {
-            if (drv.letter.compare(QStringLiteral("M"), Qt::CaseInsensitive) == 0) {
-                ramDrive = drv;
-                haveRamDrive = true;
-                break;
+        // On SIBO, RAM may be split across multiple RAM-backed drives.
+        // Aggregate all RAM drives to represent effective RAM-disk capacity.
+        if (d.isSibo) {
+            quint64 ramTotalSum = 0;
+            quint64 ramFreeSum = 0;
+            bool haveRamDrives = false;
+            for (const auto &drv : d.drives) {
+                if (!drv.isRam) continue;
+                haveRamDrives = true;
+                ramTotalSum += drv.totalBytes;
+                ramFreeSum += drv.freeBytes;
+            }
+            if (haveRamDrives && ramTotalSum > 0) {
+                d.ramTotal = ramTotalSum;
+                d.ramFree = ramFreeSum;
+                d.ramDisk = ramTotalSum;
             }
         }
-        if (!haveRamDrive) {
+
+        // SIBO battery is per-drive (RFSV16_FDEVICEREAD). For the dashboard,
+        // use M: battery as machine battery proxy, then fall back to any RAM drive.
+        if (d.isSibo) {
+            DeviceInfoWidget::DriveInfo battDrive;
+            bool haveBattDrive = false;
+            auto preferDrive = [&](const DeviceInfoWidget::DriveInfo &drv) {
+                if (!isRealBatteryState(drv.batteryStatus)) return;
+                battDrive = drv;
+                haveBattDrive = true;
+            };
+
+            // 1) Real battery state on M:
             for (const auto &drv : d.drives) {
-                if (drv.isRam) {
-                    ramDrive = drv;
-                    haveRamDrive = true;
+                if (drv.letter.compare(QStringLiteral("M"), Qt::CaseInsensitive) == 0) {
+                    preferDrive(drv);
+                    if (haveBattDrive) break;
+                }
+            }
+
+            // 2) Real battery state on any RAM drive
+            if (!haveBattDrive) {
+                for (const auto &drv : d.drives) {
+                    if (drv.isRam) {
+                        preferDrive(drv);
+                        if (haveBattDrive) break;
+                    }
+                }
+            }
+
+            // 3) Real battery state on any drive
+            if (!haveBattDrive) {
+                for (const auto &drv : d.drives) {
+                    preferDrive(drv);
+                    if (haveBattDrive) break;
+                }
+            }
+
+            // 4) Fall back to M: even if status is Not supported/unknown
+            for (const auto &drv : d.drives) {
+                if (haveBattDrive) break;
+                if (drv.letter.compare(QStringLiteral("M"), Qt::CaseInsensitive) == 0
+                    && !drv.batteryStatusText.isEmpty()) {
+                    battDrive = drv;
+                    haveBattDrive = true;
                     break;
                 }
             }
-        }
-        if (haveRamDrive && ramDrive.totalBytes > 0) {
-            d.ramTotal = ramDrive.totalBytes;
-            d.ramFree = ramDrive.freeBytes;
-            d.ramDisk = ramDrive.totalBytes;
+
+            // 5) Fall back to any non-empty status
+            if (!haveBattDrive) {
+                for (const auto &drv : d.drives) {
+                    if (!drv.batteryStatusText.isEmpty()) {
+                        battDrive = drv;
+                        haveBattDrive = true;
+                        break;
+                    }
+                }
+            }
+
+            if (haveBattDrive) {
+                d.mainBattery.statusText = QObject::tr("%1 (from %2:)")
+                    .arg(battDrive.batteryStatusText, battDrive.letter);
+            } else {
+                d.mainBattery.statusText = QObject::tr("Unknown (not reported by drives)");
+            }
+            d.mainBattery.percent = -1;
+            d.mainBattery.externalPower = false;
+            d.backupBattery.statusText = QObject::tr("Not available on SIBO");
+            d.backupBattery.percent = -1;
         }
 
         return d;

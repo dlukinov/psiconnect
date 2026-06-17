@@ -52,6 +52,21 @@ void ConnectionManager::startNcpd(const QString &serialPort)
     connect(m_ncpdProcess, &QProcess::errorOccurred,
             this, &ConnectionManager::onNcpdError);
 
+    connect(m_ncpdProcess, &QProcess::readyReadStandardOutput, this, [this]() {
+        if (!m_ncpdProcess) return;
+        const QString out = QString::fromLocal8Bit(m_ncpdProcess->readAllStandardOutput()).trimmed();
+        if (!out.isEmpty()) {
+            qInfo().noquote() << QStringLiteral("[ncpd] %1").arg(out);
+        }
+    });
+    connect(m_ncpdProcess, &QProcess::readyReadStandardError, this, [this]() {
+        if (!m_ncpdProcess) return;
+        const QString err = QString::fromLocal8Bit(m_ncpdProcess->readAllStandardError()).trimmed();
+        if (!err.isEmpty()) {
+            qWarning().noquote() << QStringLiteral("[ncpd] %1").arg(err);
+        }
+    });
+
     // ncpd options:
     //  -d  --dontfork     Stay in foreground (required so we own the process)
     //  -s  --serial=DEV   Serial device
@@ -66,7 +81,7 @@ void ConnectionManager::startNcpd(const QString &serialPort)
     if (baud > 0) {
         args << QStringLiteral("-b") << QString::number(baud);
     }
-    m_ncpdProcess->setProcessChannelMode(QProcess::MergedChannels);
+    m_ncpdProcess->setProcessChannelMode(QProcess::SeparateChannels);
     m_ncpdProcess->start(QStringLiteral("ncpd"), args);
 }
 
