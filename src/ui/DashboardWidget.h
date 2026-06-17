@@ -43,8 +43,11 @@ signals:
 private slots:
     void onProfileSelectionChanged();
     void onConnectClicked();
+    void onBackupSettingsClicked();
     void onEditClicked();
     void onDeleteClicked();
+    void onBackupClicked();
+    void onRestoreClicked();
     void onDeviceInfoReady();
 
 private:
@@ -60,6 +63,9 @@ private:
     QLabel      *m_deviceInfoLabel;
     QPushButton *m_connectBtn;
     QPushButton *m_disconnectBtn;
+    QPushButton *m_backupSettingsBtn;
+    QPushButton *m_backupBtn;
+    QPushButton *m_restoreBtn;
     QPushButton *m_editBtn;
     QPushButton *m_deleteBtn;
     QGroupBox   *m_detailGroup;

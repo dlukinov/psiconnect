@@ -3,6 +3,10 @@
 #include "core/ProfileManager.h"
 #include "core/ConnectionManager.h"
 #include "core/PlpConnection.h"
+#include "core/BackupManager.h"
+#include "BackupConfigDialog.h"
+#include "BackupSelectionDialog.h"
+#include "BackupTransferDialog.h"
 
 #include "rpcs.h"
 #include "rfsv.h"
@@ -20,6 +24,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QVBoxLayout>
+#include <QDir>
 
 DashboardWidget::DashboardWidget(ProfileManager *pm,
                                   ConnectionManager *cm,
@@ -72,16 +77,25 @@ void DashboardWidget::setupUi()
     auto *btnRow = new QHBoxLayout;
     m_connectBtn    = new QPushButton(tr("Connect"),    detailPanel);
     m_disconnectBtn = new QPushButton(tr("Disconnect"), detailPanel);
+    m_backupSettingsBtn = new QPushButton(tr("Backup Settings"), detailPanel);
+    m_backupBtn     = new QPushButton(tr("Backup"), detailPanel);
+    m_restoreBtn    = new QPushButton(tr("Restore"), detailPanel);
     m_editBtn       = new QPushButton(tr("Edit…"),      detailPanel);
     m_deleteBtn     = new QPushButton(tr("Delete"),     detailPanel);
 
     m_disconnectBtn->setEnabled(false);
+    m_backupSettingsBtn->setEnabled(false);
+    m_backupBtn->setEnabled(false);
+    m_restoreBtn->setEnabled(false);
     m_connectBtn->setEnabled(false);
     m_editBtn->setEnabled(false);
     m_deleteBtn->setEnabled(false);
 
     btnRow->addWidget(m_connectBtn);
     btnRow->addWidget(m_disconnectBtn);
+    btnRow->addWidget(m_backupSettingsBtn);
+    btnRow->addWidget(m_backupBtn);
+    btnRow->addWidget(m_restoreBtn);
     btnRow->addStretch();
     btnRow->addWidget(m_editBtn);
     btnRow->addWidget(m_deleteBtn);
@@ -105,6 +119,9 @@ void DashboardWidget::setupUi()
             this, &DashboardWidget::onProfileSelectionChanged);
     connect(m_connectBtn,    &QPushButton::clicked, this, &DashboardWidget::onConnectClicked);
     connect(m_disconnectBtn, &QPushButton::clicked, this, &DashboardWidget::disconnectRequested);
+    connect(m_backupSettingsBtn, &QPushButton::clicked, this, &DashboardWidget::onBackupSettingsClicked);
+    connect(m_backupBtn,     &QPushButton::clicked, this, &DashboardWidget::onBackupClicked);
+    connect(m_restoreBtn,    &QPushButton::clicked, this, &DashboardWidget::onRestoreClicked);
     connect(m_editBtn,       &QPushButton::clicked, this, &DashboardWidget::onEditClicked);
     connect(m_deleteBtn,     &QPushButton::clicked, this, &DashboardWidget::onDeleteClicked);
 }
@@ -193,6 +210,9 @@ void DashboardWidget::onDeviceConnected(PdaProfile *profile)
                            .arg(profile->name()));
     m_connectBtn->setEnabled(false);
     m_disconnectBtn->setEnabled(true);
+    m_backupSettingsBtn->setEnabled(true);
+    m_backupBtn->setEnabled(true);
+    m_restoreBtn->setEnabled(true);
     fetchDeviceInfo();
 }
 
@@ -202,6 +222,168 @@ void DashboardWidget::onDeviceDisconnected()
     m_statusLabel->setText(tr("<span style='color:gray'>&#9679; Not connected</span>"));
     m_connectBtn->setEnabled(selectedProfile() != nullptr);
     m_disconnectBtn->setEnabled(false);
+    m_backupSettingsBtn->setEnabled(false);
+    m_backupBtn->setEnabled(false);
+    m_restoreBtn->setEnabled(false);
+}
+
+void DashboardWidget::onBackupSettingsClicked()
+{
+    if (!m_connectionManager->isConnected()) return;
+    auto *profile = m_connectionManager->activeProfile();
+    if (!profile) profile = selectedProfile();
+    if (!profile) return;
+
+    RFSV *fs = m_connectionManager->connection()->rfsvHandle();
+    if (!fs) return;
+
+    QStringList availableDrives;
+    uint32_t drivesBitset = 0;
+    if (fs->devlist(drivesBitset) == RFSV::E_PSI_GEN_NONE) {
+        for (int d = 0; d < 26; ++d) {
+            if (drivesBitset & (1u << d)) {
+                availableDrives.append(QString(QChar('A' + d)));
+            }
+        }
+    }
+
+    if (availableDrives.isEmpty()) {
+        QMessageBox::warning(this, tr("Backup Settings"), tr("No drives found on device."));
+        return;
+    }
+
+    QStringList selected = profile->backupDrives();
+    if (selected.isEmpty()) {
+        selected = availableDrives;
+    }
+
+    BackupConfigDialog cfg(availableDrives,
+                           selected,
+                           profile->backupExcludePatterns(),
+                           profile->backupLimit(),
+                           this);
+    if (cfg.exec() != QDialog::Accepted) return;
+
+    if (cfg.selectedDrives().isEmpty()) {
+        QMessageBox::warning(this, tr("Backup Settings"), tr("Select at least one drive for backup."));
+        return;
+    }
+
+    profile->setBackupDrives(cfg.selectedDrives());
+    profile->setBackupExcludePatterns(cfg.excludePatterns());
+    profile->setBackupLimit(cfg.backupLimit());
+    m_profileManager->save();
+    QMessageBox::information(this, tr("Backup Settings"), tr("Backup settings saved for this device."));
+}
+
+void DashboardWidget::onBackupClicked()
+{
+    if (!m_connectionManager->isConnected()) return;
+    auto *profile = m_connectionManager->activeProfile();
+    if (!profile) profile = selectedProfile();
+    if (!profile) return;
+
+    RFSV *fs = m_connectionManager->connection()->rfsvHandle();
+    if (!fs) return;
+
+    QStringList availableDrives;
+    uint32_t drivesBitset = 0;
+    if (fs->devlist(drivesBitset) == RFSV::E_PSI_GEN_NONE) {
+        for (int d = 0; d < 26; ++d) {
+            if (drivesBitset & (1u << d)) {
+                availableDrives.append(QString(QChar('A' + d)));
+            }
+        }
+    }
+    if (availableDrives.isEmpty()) {
+        QMessageBox::warning(this, tr("Backup"), tr("No drives found on device."));
+        return;
+    }
+
+    // First backup requires configuration.
+    if (profile->backupDrives().isEmpty()) {
+        BackupConfigDialog cfg(availableDrives,
+                               availableDrives,
+                               profile->backupExcludePatterns(),
+                               profile->backupLimit(),
+                               this);
+        if (cfg.exec() != QDialog::Accepted) return;
+        if (cfg.selectedDrives().isEmpty()) {
+            QMessageBox::warning(this, tr("Backup"), tr("Select at least one drive for backup."));
+            return;
+        }
+        profile->setBackupDrives(cfg.selectedDrives());
+        profile->setBackupExcludePatterns(cfg.excludePatterns());
+        profile->setBackupLimit(cfg.backupLimit());
+        m_profileManager->save();
+    }
+
+    const QDateTime now = QDateTime::currentDateTime();
+    const QString backupRoot = BackupManager::backupRootPath(profile);
+    const QString dirName = BackupManager::backupDirectoryName(profile->name(), now);
+    const QString backupDir = backupRoot + QLatin1Char('/') + dirName;
+    QDir().mkpath(backupDir);
+
+    BackupTransferDialog dlg(fs,
+                             BackupTransferDialog::Mode::Backup,
+                             profile->backupDrives(),
+                             profile->backupExcludePatterns(),
+                             backupDir,
+                             this);
+    dlg.exec();
+
+    if (!dlg.isCancelled()) {
+        BackupManager::writeMetadata(backupDir, profile->name(), now, profile->backupDrives(), false);
+        BackupManager::applyRetention(profile, profile->backupLimit());
+        QMessageBox::information(this, tr("Backup"), tr("Backup completed:\n%1").arg(backupDir));
+    }
+}
+
+void DashboardWidget::onRestoreClicked()
+{
+    if (!m_connectionManager->isConnected()) return;
+    auto *profile = m_connectionManager->activeProfile();
+    if (!profile) profile = selectedProfile();
+    if (!profile) return;
+
+    RFSV *fs = m_connectionManager->connection()->rfsvHandle();
+    if (!fs) return;
+
+    const auto backups = BackupManager::listBackups(profile);
+    if (backups.isEmpty()) {
+        QMessageBox::information(this, tr("Restore"), tr("No backups found for this device."));
+        return;
+    }
+
+    BackupSelectionDialog pick(backups, this);
+    if (pick.exec() != QDialog::Accepted) return;
+
+    const auto updates = pick.stickyUpdates();
+    for (const auto &u : updates) {
+        BackupManager::updateSticky(u.first, u.second);
+    }
+
+    const QString selectedBackup = pick.selectedBackupPath();
+    if (selectedBackup.isEmpty()) {
+        QMessageBox::warning(this, tr("Restore"), tr("Select a backup to restore."));
+        return;
+    }
+
+    if (QMessageBox::question(this,
+                              tr("Confirm Restore"),
+                              tr("This will copy backed-up files to the device and replace existing files. Continue?"),
+                              QMessageBox::Yes | QMessageBox::No,
+                              QMessageBox::No) != QMessageBox::Yes) {
+        return;
+    }
+
+    BackupTransferDialog dlg(fs,
+                             BackupTransferDialog::Mode::Restore,
+                             {},
+                             {},
+                             selectedBackup,
+                             this);
+    dlg.exec();
 }
 
 // ── Device info fetcher ───────────────────────────────────────────────────────
@@ -229,15 +411,15 @@ void DashboardWidget::fetchDeviceInfo()
 
     RPCS *rpc = m_connectionManager->connection()->rpcsHandle();
     RFSV *fs  = m_connectionManager->connection()->rfsvHandle();
-    if (!rpc || !fs) return;
+    if (!fs) return;
 
     QFuture<DeviceInfoWidget::DeviceData> fut = QtConcurrent::run([rpc, fs]() {
         DeviceInfoWidget::DeviceData d;
 
         // ── Machine info (EPOC/RPCS32 only; SIBO returns E_PSI_NOT_SIBO) ─────
         RPCS::machineInfo mi{};
-        const bool hasMachineInfo =
-            (rpc->getMachineInfo(mi) == RFSV::E_PSI_GEN_NONE);
+        const bool hasMachineInfo = rpc
+            && (rpc->getMachineInfo(mi) == RFSV::E_PSI_GEN_NONE);
 
         if (hasMachineInfo) {
             d.machineName = QString::fromLatin1(mi.machineName);
@@ -261,6 +443,9 @@ void DashboardWidget::fetchDeviceInfo()
             // SIBO/Series 3 — basic identification only
             d.machineType = QObject::tr("SIBO device");
             d.machineName = QObject::tr("(detailed info not available on SIBO)");
+            d.romVersion  = QObject::tr("Unavailable");
+            d.mainBattery.statusText = QObject::tr("Unknown");
+            d.backupBattery.statusText = QObject::tr("Unknown");
         }
 
         // ── Drive list (works on both SIBO and EPOC) ─────────────────────────
@@ -274,6 +459,24 @@ void DashboardWidget::fetchDeviceInfo()
                 di.freeBytes  = drv.getSpace();
                 di.isRam      = (drv.getMediaType() == MediaType::kRAM);
                 d.drives.append(di);
+            }
+        } else {
+            uint32_t drivesBitset = 0;
+            if (fs->devlist(drivesBitset) == RFSV::E_PSI_GEN_NONE) {
+                for (int i = 0; i < 26; ++i) {
+                    if (!(drivesBitset & (1u << i))) continue;
+                    const char letter = static_cast<char>('A' + i);
+                    Drive drv;
+                    if (fs->devinfo(letter, drv) != RFSV::E_PSI_GEN_NONE) continue;
+
+                    DeviceInfoWidget::DriveInfo di;
+                    di.letter     = QString(QLatin1Char(letter));
+                    di.name       = QString::fromStdString(drv.getName());
+                    di.totalBytes = drv.getSize();
+                    di.freeBytes  = drv.getSpace();
+                    di.isRam      = (drv.getMediaType() == MediaType::kRAM);
+                    d.drives.append(di);
+                }
             }
         }
 

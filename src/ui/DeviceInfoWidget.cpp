@@ -119,17 +119,18 @@ void DeviceInfoWidget::populate(const DeviceData &d)
     const QString machText = d.machineName.isEmpty()
         ? d.machineType
         : QStringLiteral("%1 (%2)").arg(d.machineName, d.machineType);
-    m_machineLabel->setText(machText);
-    m_romLabel->setText(d.romVersion);
+    m_machineLabel->setText(machText.isEmpty() ? tr("Unknown") : machText);
+    m_romLabel->setText(d.romVersion.isEmpty() ? tr("Unknown") : d.romVersion);
 
     // RAM
-    const quint64 ramUsed = d.ramTotal > d.ramFree ? d.ramTotal - d.ramFree : 0;
-    QString ramText = QStringLiteral("%1 free / %2 total")
-                      .arg(fmtBytes(d.ramFree), fmtBytes(d.ramTotal));
-    if (d.ramDisk > 0)
-        ramText += QStringLiteral("  (RAM disk: %1)").arg(fmtBytes(d.ramDisk));
-    m_ramLabel->setText(ramText);
     if (d.ramTotal > 0) {
+        const quint64 ramUsed = d.ramTotal > d.ramFree ? d.ramTotal - d.ramFree : 0;
+        QString ramText = QStringLiteral("%1 free / %2 total")
+                          .arg(fmtBytes(d.ramFree), fmtBytes(d.ramTotal));
+        if (d.ramDisk > 0)
+            ramText += QStringLiteral("  (RAM disk: %1)").arg(fmtBytes(d.ramDisk));
+        m_ramLabel->setText(ramText);
+
         const int pct = static_cast<int>(ramUsed * 100 / d.ramTotal);
         m_ramBar->setValue(pct);
         m_ramBar->setFormat(QStringLiteral("%1 used (%p%)").arg(fmtBytes(ramUsed)));
@@ -139,11 +140,17 @@ void DeviceInfoWidget::populate(const DeviceData &d)
         m_ramBar->setStyleSheet(
             QStringLiteral("QProgressBar{border:1px solid #888;border-radius:3px;}"
                            "QProgressBar::chunk{background:%1;border-radius:2px;}").arg(chunk));
+        m_ramBar->setVisible(true);
+    } else {
+        m_ramLabel->setText(tr("Unavailable"));
+        m_ramBar->setValue(0);
+        m_ramBar->setFormat(tr("Unavailable"));
+        m_ramBar->setVisible(true);
     }
 
     // Main battery
-    m_mainBattLabel->setText(
-        batteryStateText(d.mainBattery.percent, d.mainBattery.statusText));
+    const QString mainStatus = d.mainBattery.statusText.isEmpty() ? tr("Unknown") : d.mainBattery.statusText;
+    m_mainBattLabel->setText(batteryStateText(d.mainBattery.percent, mainStatus));
     if (d.mainBattery.percent >= 0) {
         m_mainBattBar->setValue(d.mainBattery.percent);
         const QString chunk = d.mainBattery.percent < 20
@@ -160,7 +167,7 @@ void DeviceInfoWidget::populate(const DeviceData &d)
     }
 
     // Backup battery
-    m_backupBattLabel->setText(d.backupBattery.statusText);
+    m_backupBattLabel->setText(d.backupBattery.statusText.isEmpty() ? tr("Unknown") : d.backupBattery.statusText);
 
     // External power
     m_powerLabel->setText(d.mainBattery.externalPower ? tr("Yes") : tr("No"));

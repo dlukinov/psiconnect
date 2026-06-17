@@ -4,6 +4,7 @@
 #include <QString>
 #include <QDateTime>
 #include <QJsonObject>
+#include <QStringList>
 
 /**
  * Represents the Psion platform generation.
@@ -91,6 +92,16 @@ public:
     QDateTime lastSynced() const;
     void setLastSynced(const QDateTime &dt);
 
+    // ── Backup configuration (per device) ───────────────────────────────
+    QStringList backupDrives() const;
+    void setBackupDrives(const QStringList &drives);
+
+    QStringList backupExcludePatterns() const;
+    void setBackupExcludePatterns(const QStringList &patterns);
+
+    int backupLimit() const;
+    void setBackupLimit(int limit);
+
     // ── Serialisation ─────────────────────────────────────────────────────
     QJsonObject toJson() const;
     void fromJson(const QJsonObject &json);
@@ -110,4 +121,7 @@ private:
     int     m_baudRate{0};
     QDateTime m_lastConnected;
     QDateTime m_lastSynced;
+    QStringList m_backupDrives;
+    QStringList m_backupExcludePatterns;
+    int m_backupLimit{3};
 };

@@ -2,6 +2,7 @@
 
 #include <QJsonArray>
 #include <QUuid>
+#include <QtGlobal>
 
 // ── Free functions ────────────────────────────────────────────────────────────
 
@@ -109,6 +110,27 @@ void PdaProfile::setLastConnected(const QDateTime &dt) { m_lastConnected = dt; e
 QDateTime PdaProfile::lastSynced() const { return m_lastSynced; }
 void PdaProfile::setLastSynced(const QDateTime &dt) { m_lastSynced = dt; emit modified(); }
 
+QStringList PdaProfile::backupDrives() const { return m_backupDrives; }
+void PdaProfile::setBackupDrives(const QStringList &drives)
+{
+    m_backupDrives = drives;
+    emit modified();
+}
+
+QStringList PdaProfile::backupExcludePatterns() const { return m_backupExcludePatterns; }
+void PdaProfile::setBackupExcludePatterns(const QStringList &patterns)
+{
+    m_backupExcludePatterns = patterns;
+    emit modified();
+}
+
+int PdaProfile::backupLimit() const { return m_backupLimit; }
+void PdaProfile::setBackupLimit(int limit)
+{
+    m_backupLimit = qMax(1, limit);
+    emit modified();
+}
+
 QJsonObject PdaProfile::toJson() const
 {
     return {
@@ -122,6 +144,9 @@ QJsonObject PdaProfile::toJson() const
         { QStringLiteral("baudRate"),      m_baudRate },
         { QStringLiteral("lastConnected"), m_lastConnected.toString(Qt::ISODate) },
         { QStringLiteral("lastSynced"),    m_lastSynced.toString(Qt::ISODate) },
+        { QStringLiteral("backupDrives"), QJsonArray::fromStringList(m_backupDrives) },
+        { QStringLiteral("backupExcludePatterns"), QJsonArray::fromStringList(m_backupExcludePatterns) },
+        { QStringLiteral("backupLimit"), m_backupLimit },
     };
 }
 
@@ -140,4 +165,11 @@ void PdaProfile::fromJson(const QJsonObject &j)
         j.value(QStringLiteral("lastConnected")).toString(), Qt::ISODate);
     m_lastSynced = QDateTime::fromString(
         j.value(QStringLiteral("lastSynced")).toString(), Qt::ISODate);
+    for (const auto &v : j.value(QStringLiteral("backupDrives")).toArray()) {
+        m_backupDrives.append(v.toString());
+    }
+    for (const auto &v : j.value(QStringLiteral("backupExcludePatterns")).toArray()) {
+        m_backupExcludePatterns.append(v.toString());
+    }
+    m_backupLimit = qMax(1, j.value(QStringLiteral("backupLimit")).toInt(3));
 }

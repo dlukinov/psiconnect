@@ -9,6 +9,7 @@ set(SOURCES
     core/NcpdProcess.cpp
     core/DeviceDetector.cpp
     core/AppLibrary.cpp
+    core/BackupManager.cpp
 
     # Organizer
     organizer/OrganizerEntry.cpp
@@ -25,6 +26,9 @@ set(SOURCES
     ui/FileManagerWidget.cpp
     ui/FileTransferDialog.cpp
     ui/MultiSelectFileDialog.cpp
+    ui/BackupConfigDialog.cpp
+    ui/BackupSelectionDialog.cpp
+    ui/BackupTransferDialog.cpp
     ui/OrganizerWidget.cpp
     ui/AppManagerWidget.cpp
     ui/AppStoreWidget.cpp
@@ -40,6 +44,7 @@ set(HEADERS
     core/ConnectionManager.h
     core/DeviceDetector.h
     core/AppLibrary.h
+    core/BackupManager.h
 
     organizer/OrganizerEntry.h
     organizer/SiboParser.h
@@ -56,6 +61,9 @@ set(HEADERS
     ui/AppStoreWidget.h
     ui/FileTransferDialog.h
     ui/MultiSelectFileDialog.h
+    ui/BackupConfigDialog.h
+    ui/BackupSelectionDialog.h
+    ui/BackupTransferDialog.h
 )
 
 add_executable(psiconnect ${SOURCES} ${HEADERS})
