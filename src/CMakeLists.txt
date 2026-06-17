@@ -24,6 +24,7 @@ set(SOURCES
     ui/DeviceInfoWidget.cpp
     ui/FileManagerWidget.cpp
     ui/FileTransferDialog.cpp
+    ui/MultiSelectFileDialog.cpp
     ui/OrganizerWidget.cpp
     ui/AppManagerWidget.cpp
     ui/AppStoreWidget.cpp
@@ -54,6 +55,7 @@ set(HEADERS
     ui/AppManagerWidget.h
     ui/AppStoreWidget.h
     ui/FileTransferDialog.h
+    ui/MultiSelectFileDialog.h
 )
 
 add_executable(psiconnect ${SOURCES} ${HEADERS})

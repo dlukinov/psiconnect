@@ -1,6 +1,8 @@
 #include "FileManagerWidget.h"
 #include "core/ConnectionManager.h"
 #include "core/PlpConnection.h"
+#include "FileTransferDialog.h"
+#include "MultiSelectFileDialog.h"
 
 #include "rfsv.h"
 #include "plpdirent.h"
@@ -17,7 +19,7 @@
 #include <QPushButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
-#include "FileTransferDialog.h"
+#include <QStandardPaths>
 
 FileManagerWidget::FileManagerWidget(ConnectionManager *cm, QWidget *parent)
     : QWidget(parent)
@@ -274,14 +276,9 @@ void FileManagerWidget::onPutFile()
     }
 
     // ── 3. Choose local files/directories (allow multiple) ───────────────────
-    // Use a single file dialog that allows selecting both files and directories
-    // with multi-select. Don't use native dialog to ensure consistent behavior.
-    QFileDialog fileDialog(this);
-    fileDialog.setWindowTitle(tr("Select Files or Directory to Upload"));
-    fileDialog.setFileMode(QFileDialog::ExistingFiles);
-    fileDialog.setOption(QFileDialog::DontUseNativeDialog, true);
-    fileDialog.setOption(QFileDialog::ShowDirsOnly, false);
-    fileDialog.setOption(QFileDialog::ReadOnly, true);
+    // Use custom file browser for proper multi-select of files AND directories
+    MultiSelectFileDialog fileDialog(this);
+    fileDialog.setDirectory(QStandardPaths::writableLocation(QStandardPaths::HomeLocation));
     
     if (fileDialog.exec() != QDialog::Accepted) return;
     
