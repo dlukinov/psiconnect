@@ -18,8 +18,12 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QTreeWidget>
+#include <QAbstractItemView>
 #include <QVBoxLayout>
 #include <QStandardPaths>
+
+#include <algorithm>
+#include <functional>
 
 FileManagerWidget::FileManagerWidget(ConnectionManager *cm, QWidget *parent)
     : QWidget(parent)
@@ -50,6 +54,7 @@ void FileManagerWidget::setupUi()
     m_tree->setHeaderLabels({ tr("Name"), tr("Size"), tr("Modified"), tr("Attributes") });
     m_tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_tree->setRootIsDecorated(true);
+    m_tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
 
     m_statusLabel = new QLabel(this);
     m_progressBar = new QProgressBar(this);
@@ -70,7 +75,21 @@ void FileManagerWidget::setupUi()
             && !item->data(0, Qt::UserRole + 1).toString().isEmpty()
             && item->childCount() == 0;  // directories have a placeholder child
         m_getBtn->setEnabled(isFile && m_connectionManager->isConnected());
-        m_deleteBtn->setEnabled(isFile && m_connectionManager->isConnected());
+    });
+    connect(m_tree, &QTreeWidget::itemSelectionChanged, this, [this]() {
+        if (!m_connectionManager->isConnected()) {
+            m_deleteBtn->setEnabled(false);
+            return;
+        }
+        const auto selected = m_tree->selectedItems();
+        bool hasDeletable = false;
+        for (const auto *it : selected) {
+            if (!it->data(0, Qt::UserRole + 1).toString().isEmpty()) {
+                hasDeletable = true;
+                break;
+            }
+        }
+        m_deleteBtn->setEnabled(hasDeletable);
     });
     connect(m_getBtn,    &QPushButton::clicked, this, &FileManagerWidget::onGetFile);
     connect(m_putBtn,    &QPushButton::clicked, this, &FileManagerWidget::onPutFile);
@@ -353,24 +372,100 @@ bool FileManagerWidget::isDriveWritable(char driveLetter) const
 
 void FileManagerWidget::onDeleteFile()
 {
-    auto *item = m_tree->currentItem();
-    if (!item) return;
-    const QString remotePath = item->data(0, Qt::UserRole + 1).toString();
-    if (remotePath.isEmpty()) return;
-
-    if (QMessageBox::question(this, tr("Delete File"),
-            tr("Delete %1 on the PDA?").arg(item->text(0))) != QMessageBox::Yes)
-        return;
-
     RFSV *fs = m_connectionManager->connection()->rfsvHandle();
     if (!fs) return;
 
-    const Enum<RFSV::errs> err = fs->remove(remotePath.toStdString().c_str());
-    if (err == RFSV::E_PSI_GEN_NONE) {
-        delete item;
-    } else {
-        QMessageBox::warning(this, tr("Error"),
-            tr("Delete failed (error %1)").arg(
-                QString::fromStdString(err.toString())));
+    struct DeleteTarget {
+        QString path;
+        bool isDir;
+    };
+
+    QList<DeleteTarget> targets;
+    const auto selected = m_tree->selectedItems();
+    for (auto *item : selected) {
+        const QString remotePath = item->data(0, Qt::UserRole + 1).toString();
+        if (remotePath.isEmpty()) continue;
+        targets.push_back({remotePath, remotePath.endsWith(QLatin1Char('\\'))});
+    }
+
+    if (targets.isEmpty()) return;
+
+    std::sort(targets.begin(), targets.end(), [](const DeleteTarget &a, const DeleteTarget &b) {
+        return a.path.size() < b.path.size();
+    });
+
+    QList<DeleteTarget> deduped;
+    for (const auto &t : targets) {
+        bool covered = false;
+        for (const auto &p : deduped) {
+            if (p.isDir && t.path.startsWith(p.path, Qt::CaseInsensitive)) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) deduped.push_back(t);
+    }
+
+    const QString title = (deduped.size() == 1) ? tr("Delete Item") : tr("Delete Items");
+    const QString msg = (deduped.size() == 1)
+        ? tr("Delete %1 on the PDA?").arg(deduped.first().path)
+        : tr("Delete %1 selected items on the PDA?").arg(deduped.size());
+
+    if (QMessageBox::question(this, title, msg, QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+        != QMessageBox::Yes) {
+        return;
+    }
+
+    std::function<Enum<RFSV::errs>(const QString &)> deleteRemoteDir;
+    deleteRemoteDir = [fs, &deleteRemoteDir](const QString &dirPath) -> Enum<RFSV::errs> {
+        PlpDir entries;
+        const QString pattern = dirPath + QLatin1String("*");
+        Enum<RFSV::errs> err = fs->dir(pattern.toStdString().c_str(), entries);
+        if (err != RFSV::E_PSI_GEN_NONE) {
+            return err;
+        }
+
+        for (const auto &entry : entries) {
+            const QString name = QString::fromStdString(entry.getName());
+            if (name == QLatin1String(".") || name == QLatin1String("..")) {
+                continue;
+            }
+            const bool isDir = (entry.getAttr() & RFSV::PSI_A_DIR) != 0;
+            if (isDir) {
+                const QString childDir = dirPath + name + QLatin1Char('\\');
+                err = deleteRemoteDir(childDir);
+                if (err != RFSV::E_PSI_GEN_NONE) return err;
+            } else {
+                const QString childFile = dirPath + name;
+                err = fs->remove(childFile.toStdString().c_str());
+                if (err != RFSV::E_PSI_GEN_NONE) return err;
+            }
+        }
+
+        return fs->rmdir(dirPath.toStdString().c_str());
+    };
+
+    int deletedCount = 0;
+    for (const auto &t : deduped) {
+        Enum<RFSV::errs> err = RFSV::E_PSI_GEN_NONE;
+        if (t.isDir) {
+            err = deleteRemoteDir(t.path);
+        } else {
+            err = fs->remove(t.path.toStdString().c_str());
+        }
+
+        if (err != RFSV::E_PSI_GEN_NONE) {
+            QMessageBox::warning(this, tr("Error"),
+                tr("Delete failed for %1 (error %2)")
+                    .arg(t.path)
+                    .arg(QString::fromStdString(err.toString())));
+            break;
+        }
+        deletedCount++;
+    }
+
+    if (deletedCount > 0) {
+        refreshDrives();
+        m_statusLabel->setText(tr("Deleted %1 item(s).").arg(deletedCount));
     }
 }

@@ -107,6 +107,7 @@ void FileTransferDialog::onStartFile(const QString &remoteName, qulonglong fileS
 
 void FileTransferDialog::onFileCompleted(const QString &remoteName)
 {
+    Q_UNUSED(remoteName);
     m_filesCompleted++;
     m_transferredBytes += m_currentFileTotal;
     m_currentFileTotal = 0;
@@ -128,6 +129,11 @@ void FileTransferDialog::onTransferFinished()
     if (isCancelled()) {
         m_statusLabel->setText(tr("Transfer cancelled."));
     } else {
+        m_transferredBytes = m_totalBytes;
+        m_currentFileTotal = 0;
+        m_currentFileTransferred = 0;
+        m_overallBar->setValue(100);
+        m_fileBar->setValue(100);
         m_statusLabel->setText(tr("Transfer complete."));
     }
     m_cancelBtn->setText(tr("Close"));
@@ -256,12 +262,8 @@ void FileTransferDialog::transferWorker()
     int index = 1;
     for (const auto &fp : queue) {
         if (m_cancelFlag.load()) break;
-        
+
         // Check if file already exists on destination
-        if (m_fileActionOverride == Skip) {
-            m_fileActionOverride = Skip;  // Reset for next file (unless overridden)
-        }
-        
         FileAction action = Skip;
         if (m_fileActionOverride == SkipAll) {
             action = SkipAll;
@@ -272,8 +274,13 @@ void FileTransferDialog::transferWorker()
         }
         
         if (action == Skip || action == SkipAll) {
-            // User chose to skip this file
+            // Skipped files still count toward overall operation progress.
             m_filesCompleted++;
+            m_transferredBytes += fp.size;
+            if (m_totalBytes > 0) {
+                const int ov = int((m_transferredBytes * 100) / m_totalBytes);
+                QMetaObject::invokeMethod(m_overallBar, "setValue", Qt::QueuedConnection, Q_ARG(int, ov));
+            }
             index++;
             if (action == SkipAll) m_fileActionOverride = SkipAll;
             continue;
