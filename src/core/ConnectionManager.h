@@ -1,0 +1,68 @@
+#pragma once
+
+#include <QObject>
+#include <QString>
+#include <QProcess>
+#include <QTimer>
+#include <QFutureWatcher>
+
+class PdaProfile;
+class PlpConnection;
+
+/**
+ * High-level manager that owns the ncpd process and the PlpConnection.
+ *
+ * Workflow:
+ *  1. User selects a profile (or DeviceDetector fires autodetect).
+ *  2. ConnectionManager starts ncpd on the selected serial port.
+ *  3. ConnectionManager calls PlpConnection::connect() to reach ncpd.
+ *  4. On success, emits deviceConnected().
+ *  5. Monitors ncpd process; on exit emits deviceDisconnected().
+ */
+class ConnectionManager : public QObject
+{
+    Q_OBJECT
+
+public:
+    explicit ConnectionManager(QObject *parent = nullptr);
+    ~ConnectionManager() override;
+
+    /** Start ncpd and connect to the Psion on the given serial port. */
+    void connectDevice(PdaProfile *profile, const QString &serialPort);
+
+    /** Disconnect and stop ncpd. */
+    void disconnectDevice();
+
+    bool isConnected() const;
+
+    PlpConnection* connection() const;
+
+    PdaProfile* activeProfile() const;
+
+signals:
+    void deviceConnected(PdaProfile *profile);
+    void deviceDisconnected();
+    void statusMessage(const QString &message);
+    void errorOccurred(const QString &message);
+
+private slots:
+    void onNcpdStarted();
+    void onNcpdFinished(int exitCode, QProcess::ExitStatus status);
+    void onNcpdError(QProcess::ProcessError error);
+    void scheduleRetry();
+    void onConnectFinished();
+
+private:
+    void startNcpd(const QString &serialPort);
+    void launchConnectWorker();
+
+    QProcess *m_ncpdProcess{nullptr};
+    PlpConnection *m_connection{nullptr};
+    PdaProfile *m_activeProfile{nullptr};
+    QTimer *m_retryTimer{nullptr};
+    QFutureWatcher<bool> *m_connectWatcher{nullptr};
+    bool m_connectInProgress{false};
+    QString m_pendingPort;
+
+    static constexpr int CONNECT_RETRY_MS = 2000;
+};

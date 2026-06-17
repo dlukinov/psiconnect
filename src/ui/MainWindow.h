@@ -1,0 +1,84 @@
+#pragma once
+
+#include <QMainWindow>
+#include <QStackedWidget>
+
+class ProfileManager;
+class ConnectionManager;
+class DeviceDetector;
+class AppLibrary;
+class PdaProfile;
+class DashboardWidget;
+class FileManagerWidget;
+class OrganizerWidget;
+class AppManagerWidget;
+class AppStoreWidget;
+class ProfileDialog;
+
+QT_BEGIN_NAMESPACE
+class QLabel;
+class QListWidget;
+class QStatusBar;
+class QToolBar;
+class QAction;
+QT_END_NAMESPACE
+
+/**
+ * Main application window.
+ *
+ * Layout: sidebar navigation (QListWidget) + content area (QStackedWidget).
+ * The sidebar shows pages: Dashboard | File Manager | Organizer |
+ *                          App Manager | App Store
+ */
+class MainWindow : public QMainWindow
+{
+    Q_OBJECT
+
+public:
+    explicit MainWindow(QWidget *parent = nullptr);
+    ~MainWindow() override;
+
+private slots:
+    void onDeviceArrived(const QString &port);
+    void onDeviceConnected(PdaProfile *profile);
+    void onDeviceDisconnected();
+    void onConnectRequested(PdaProfile *profile, const QString &port);
+    void onDisconnectRequested();
+    void onNewProfile();
+    void onEditProfile(PdaProfile *profile);
+    void onSidebarSelectionChanged(int row);
+    void onStatusMessage(const QString &msg);
+
+private:
+    void setupUi();
+    void setupActions();
+    void setupSidebar();
+    void setupStatusBar();
+    void updateProfileMenu();
+    void connectBackend();
+
+    // Backend
+    ProfileManager    *m_profileManager;
+    ConnectionManager *m_connectionManager;
+    DeviceDetector    *m_deviceDetector;
+    AppLibrary        *m_appLibrary;
+
+    // UI
+    QWidget       *m_centralWidget;
+    QListWidget   *m_sidebar;
+    QStackedWidget *m_stack;
+
+    DashboardWidget  *m_dashboardWidget;
+    FileManagerWidget *m_fileManagerWidget;
+    OrganizerWidget  *m_organizerWidget;
+    AppManagerWidget *m_appManagerWidget;
+    AppStoreWidget   *m_appStoreWidget;
+
+    QLabel  *m_statusLabel;
+
+    // Actions
+    QAction *m_actNewProfile;
+    QAction *m_actConnect;
+    QAction *m_actDisconnect;
+    QAction *m_actAbout;
+};

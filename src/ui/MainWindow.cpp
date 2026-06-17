@@ -1,0 +1,261 @@
+#include "MainWindow.h"
+#include "ProfileDialog.h"
+#include "DashboardWidget.h"
+#include "FileManagerWidget.h"
+#include "OrganizerWidget.h"
+#include "AppManagerWidget.h"
+#include "AppStoreWidget.h"
+
+#include "core/ProfileManager.h"
+#include "core/ConnectionManager.h"
+#include "core/DeviceDetector.h"
+#include "core/AppLibrary.h"
+#include "core/PdaProfile.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QListWidget>
+#include <QMenu>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QStatusBar>
+#include <QToolBar>
+#include <QVBoxLayout>
+
+MainWindow::MainWindow(QWidget *parent)
+    : QMainWindow(parent)
+    , m_profileManager(new ProfileManager(this))
+    , m_connectionManager(new ConnectionManager(this))
+    , m_deviceDetector(new DeviceDetector(this))
+    , m_appLibrary(new AppLibrary(this))
+{
+    setWindowTitle(tr("PsiConnect"));
+    setMinimumSize(900, 600);
+    resize(1100, 700);
+
+    m_profileManager->load();
+    m_appLibrary->load();
+
+    setupUi();
+    setupActions();
+    setupStatusBar();
+    connectBackend();
+
+    m_deviceDetector->start();
+}
+
+MainWindow::~MainWindow() = default;
+
+void MainWindow::setupUi()
+{
+    m_centralWidget = new QWidget(this);
+    setCentralWidget(m_centralWidget);
+
+    auto *rootLayout = new QHBoxLayout(m_centralWidget);
+    rootLayout->setContentsMargins(0, 0, 0, 0);
+    rootLayout->setSpacing(0);
+
+    // ── Sidebar ───────────────────────────────────────────────────────────────
+    m_sidebar = new QListWidget(m_centralWidget);
+    m_sidebar->setFixedWidth(160);
+    m_sidebar->setFrameShape(QFrame::NoFrame);
+    m_sidebar->setStyleSheet(QStringLiteral(
+        "QListWidget { background: #2b2b2b; color: #cccccc; border: none; font-size: 13px; }"
+        "QListWidget::item { padding: 10px 14px; }"
+        "QListWidget::item:selected { background: #3d6faf; color: white; }"
+        "QListWidget::item:hover:!selected { background: #3a3a3a; }"));
+
+    const QStringList pages {
+        tr("Dashboard"),
+        tr("File Manager"),
+        tr("Organizer"),
+        tr("App Manager"),
+        tr("App Store"),
+    };
+    for (const auto &p : pages)
+        m_sidebar->addItem(p);
+    m_sidebar->setCurrentRow(0);
+
+    // ── Content stack ─────────────────────────────────────────────────────────
+    m_stack = new QStackedWidget(m_centralWidget);
+
+    m_dashboardWidget   = new DashboardWidget(m_profileManager,
+                                               m_connectionManager, m_stack);
+    m_fileManagerWidget = new FileManagerWidget(m_connectionManager, m_stack);
+    m_organizerWidget   = new OrganizerWidget(m_connectionManager, m_stack);
+    m_appManagerWidget  = new AppManagerWidget(m_connectionManager, m_stack);
+    m_appStoreWidget    = new AppStoreWidget(m_appLibrary,
+                                             m_connectionManager, m_stack);
+
+    m_stack->addWidget(m_dashboardWidget);
+    m_stack->addWidget(m_fileManagerWidget);
+    m_stack->addWidget(m_organizerWidget);
+    m_stack->addWidget(m_appManagerWidget);
+    m_stack->addWidget(m_appStoreWidget);
+
+    rootLayout->addWidget(m_sidebar);
+    rootLayout->addWidget(m_stack, 1);
+
+    connect(m_sidebar, &QListWidget::currentRowChanged,
+            this, &MainWindow::onSidebarSelectionChanged);
+
+    // Forward connection requests from the dashboard
+    connect(m_dashboardWidget, &DashboardWidget::connectRequested,
+            this, &MainWindow::onConnectRequested);
+    connect(m_dashboardWidget, &DashboardWidget::disconnectRequested,
+            this, &MainWindow::onDisconnectRequested);
+    connect(m_dashboardWidget, &DashboardWidget::newProfileRequested,
+            this, &MainWindow::onNewProfile);
+    connect(m_dashboardWidget, &DashboardWidget::editProfileRequested,
+            this, &MainWindow::onEditProfile);
+}
+
+void MainWindow::setupActions()
+{
+    // ── File menu ─────────────────────────────────────────────────────────────
+    auto *fileMenu = menuBar()->addMenu(tr("&File"));
+
+    m_actNewProfile = new QAction(tr("&New PDA Profile…"), this);
+    m_actNewProfile->setShortcut(QKeySequence::New);
+    connect(m_actNewProfile, &QAction::triggered, this, &MainWindow::onNewProfile);
+    fileMenu->addAction(m_actNewProfile);
+
+    fileMenu->addSeparator();
+    QAction *actQuit = fileMenu->addAction(tr("&Quit"), qApp, &QApplication::quit,
+                                            QKeySequence::Quit);
+    Q_UNUSED(actQuit)
+
+    // ── Connection menu ───────────────────────────────────────────────────────
+    auto *connMenu = menuBar()->addMenu(tr("&Connection"));
+
+    m_actConnect = new QAction(tr("&Connect…"), this);
+    connect(m_actConnect, &QAction::triggered, this, [this]() {
+        const auto profiles = m_profileManager->profiles();
+        if (profiles.isEmpty()) {
+            QMessageBox::information(this, tr("No Profiles"),
+                tr("Create a PDA profile first (File → New PDA Profile)."));
+            return;
+        }
+        onConnectRequested(profiles.first(),
+                           profiles.first()->lastPort().isEmpty()
+                               ? QStringLiteral("/dev/ttyS0")
+                               : profiles.first()->lastPort());
+    });
+    connMenu->addAction(m_actConnect);
+
+    m_actDisconnect = new QAction(tr("&Disconnect"), this);
+    m_actDisconnect->setEnabled(false);
+    connect(m_actDisconnect, &QAction::triggered, this, &MainWindow::onDisconnectRequested);
+    connMenu->addAction(m_actDisconnect);
+
+    // ── Help menu ─────────────────────────────────────────────────────────────
+    auto *helpMenu = menuBar()->addMenu(tr("&Help"));
+    m_actAbout = helpMenu->addAction(tr("&About PsiConnect"), this, [this]() {
+        QMessageBox::about(this, tr("About PsiConnect"),
+            tr("<b>PsiConnect 0.1</b><br>"
+               "Qt GUI frontend for the plptools Psion PDA connectivity library.<br><br>"
+               "Supports SIBO (Series 3) and EPOC (Series 5) devices."));
+    });
+}
+
+void MainWindow::setupStatusBar()
+{
+    m_statusLabel = new QLabel(tr("Not connected"), this);
+    statusBar()->addPermanentWidget(m_statusLabel);
+}
+
+void MainWindow::connectBackend()
+{
+    connect(m_deviceDetector, &DeviceDetector::deviceArrived,
+            this, &MainWindow::onDeviceArrived);
+
+    connect(m_connectionManager, &ConnectionManager::deviceConnected,
+            this, &MainWindow::onDeviceConnected);
+    connect(m_connectionManager, &ConnectionManager::deviceDisconnected,
+            this, &MainWindow::onDeviceDisconnected);
+    connect(m_connectionManager, &ConnectionManager::statusMessage,
+            this, &MainWindow::onStatusMessage);
+    connect(m_connectionManager, &ConnectionManager::errorOccurred,
+            this, [this](const QString &msg) {
+        statusBar()->showMessage(tr("Error: %1").arg(msg), 5000);
+    });
+}
+
+void MainWindow::onDeviceArrived(const QString &port)
+{
+    statusBar()->showMessage(tr("Psion device detected on %1").arg(port), 4000);
+    // Check if we have a profile with this port; auto-connect if so
+    const auto profiles = m_profileManager->profiles();
+    for (auto *p : profiles) {
+        if (p->lastPort() == port && !m_connectionManager->isConnected()) {
+            onConnectRequested(p, port);
+            return;
+        }
+    }
+}
+
+void MainWindow::onDeviceConnected(PdaProfile *profile)
+{
+    m_statusLabel->setText(tr("Connected: %1").arg(profile->name()));
+    m_actConnect->setEnabled(false);
+    m_actDisconnect->setEnabled(true);
+    m_dashboardWidget->onDeviceConnected(profile);
+    m_fileManagerWidget->onDeviceConnected();
+    m_organizerWidget->onDeviceConnected();
+    m_appManagerWidget->onDeviceConnected();
+}
+
+void MainWindow::onDeviceDisconnected()
+{
+    m_statusLabel->setText(tr("Not connected"));
+    m_actConnect->setEnabled(true);
+    m_actDisconnect->setEnabled(false);
+    m_dashboardWidget->onDeviceDisconnected();
+    m_fileManagerWidget->onDeviceDisconnected();
+    m_organizerWidget->onDeviceDisconnected();
+    m_appManagerWidget->onDeviceDisconnected();
+}
+
+void MainWindow::onConnectRequested(PdaProfile *profile, const QString &port)
+{
+    if (m_connectionManager->isConnected()) return;
+    m_connectionManager->connectDevice(profile, port);
+}
+
+void MainWindow::onDisconnectRequested()
+{
+    m_connectionManager->disconnectDevice();
+}
+
+void MainWindow::onNewProfile()
+{
+    ProfileDialog dlg(nullptr, this);
+    if (dlg.exec() == QDialog::Accepted) {
+        PdaProfile *p = m_profileManager->createProfile(dlg.profileName());
+        dlg.applyToProfile(p);
+        m_profileManager->save();
+        m_dashboardWidget->refreshProfiles();
+    }
+}
+
+void MainWindow::onEditProfile(PdaProfile *profile)
+{
+    ProfileDialog dlg(profile, this);
+    if (dlg.exec() == QDialog::Accepted) {
+        dlg.applyToProfile(profile);
+        m_profileManager->save();
+        m_dashboardWidget->refreshProfiles();
+    }
+}
+
+void MainWindow::onSidebarSelectionChanged(int row)
+{
+    m_stack->setCurrentIndex(row);
+}
+
+void MainWindow::onStatusMessage(const QString &msg)
+{
+    statusBar()->showMessage(msg, 3000);
+}

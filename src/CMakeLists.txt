@@ -1,0 +1,92 @@
+set(SOURCES
+    main.cpp
+
+    # Core
+    core/PdaProfile.cpp
+    core/ProfileManager.cpp
+    core/PlpConnection.cpp
+    core/ConnectionManager.cpp
+    core/DeviceDetector.cpp
+    core/AppLibrary.cpp
+
+    # Organizer
+    organizer/OrganizerEntry.cpp
+    organizer/SiboParser.cpp
+    organizer/EpocParser.cpp
+    organizer/VCalExporter.cpp
+    organizer/OrganizerModel.cpp
+
+    # UI
+    ui/MainWindow.cpp
+    ui/ProfileDialog.cpp
+    ui/DashboardWidget.cpp
+    ui/FileManagerWidget.cpp
+    ui/OrganizerWidget.cpp
+    ui/AppManagerWidget.cpp
+    ui/AppStoreWidget.cpp
+
+    # Resources
+    resources/resources.qrc
+)
+
+set(HEADERS
+    core/PdaProfile.h
+    core/ProfileManager.h
+    core/PlpConnection.h
+    core/ConnectionManager.h
+    core/DeviceDetector.h
+    core/AppLibrary.h
+
+    organizer/OrganizerEntry.h
+    organizer/SiboParser.h
+    organizer/EpocParser.h
+    organizer/VCalExporter.h
+    organizer/OrganizerModel.h
+
+    ui/MainWindow.h
+    ui/ProfileDialog.h
+    ui/DashboardWidget.h
+    ui/FileManagerWidget.h
+    ui/OrganizerWidget.h
+    ui/AppManagerWidget.h
+    ui/AppStoreWidget.h
+)
+
+add_executable(psiconnect ${SOURCES} ${HEADERS})
+
+target_include_directories(psiconnect PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/organizer
+    ${CMAKE_CURRENT_SOURCE_DIR}/ui
+    ${PLPTOOLS_INCLUDE_DIR}
+)
+
+target_link_libraries(psiconnect PRIVATE
+    Qt5::Core
+    Qt5::Gui
+    Qt5::Widgets
+    Qt5::Network
+    Qt5::SerialPort
+    Qt5::Svg
+    Qt5::Charts
+    Qt5::Xml
+    Qt5::Concurrent
+    plp_static
+)
+
+target_compile_options(psiconnect PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+)
+
+# Install
+include(GNUInstallDirs)
+install(TARGETS psiconnect
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(FILES ${CMAKE_SOURCE_DIR}/assets/psiconnect.desktop
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/applications
+    OPTIONAL
+)

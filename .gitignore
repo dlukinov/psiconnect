@@ -1,0 +1,50 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+.cmake/
+
+# CMake artefacts
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+CTestTestfile.cmake
+_deps/
+
+# Qt generated
+moc_*.cpp
+moc_*.h
+qrc_*.cpp
+ui_*.h
+*.autogen/
+
+# Compiled output
+*.o
+*.so
+*.so.*
+*.a
+*.la
+psiconnect
+
+# IDE / editor
+.vscode/
+.idea/
+*.user
+*.pro.user
+*.kdev4
+*.sublime-project
+*.sublime-workspace
+.clangd/
+.cache/
+
+# Backup / temp
+*~
+*.bak
+*.swp
+*.tmp
+*.orig
+
+# OS
+.DS_Store
+Thumbs.db
