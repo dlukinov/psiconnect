@@ -6,6 +6,7 @@ set(SOURCES
     core/ProfileManager.cpp
     core/PlpConnection.cpp
     core/ConnectionManager.cpp
+    core/NcpdProcess.cpp
     core/DeviceDetector.cpp
     core/AppLibrary.cpp
 

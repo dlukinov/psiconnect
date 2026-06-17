@@ -1,4 +1,5 @@
 #include "ConnectionManager.h"
+#include "NcpdProcess.h"
 #include "PlpConnection.h"
 #include "PdaProfile.h"
 
@@ -42,11 +43,11 @@ void ConnectionManager::connectDevice(PdaProfile *profile, const QString &serial
 
 void ConnectionManager::startNcpd(const QString &serialPort)
 {
-    m_ncpdProcess = new QProcess(this);
+    m_ncpdProcess = new NcpdProcess(this);
     connect(m_ncpdProcess, &QProcess::started,
             this, &ConnectionManager::onNcpdStarted);
     connect(m_ncpdProcess,
-            QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            QOverload<int, QProcess::ExitStatus>::of(&NcpdProcess::finished),
             this, &ConnectionManager::onNcpdFinished);
     connect(m_ncpdProcess, &QProcess::errorOccurred,
             this, &ConnectionManager::onNcpdError);

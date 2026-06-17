@@ -48,6 +48,11 @@ MainWindow::MainWindow(QWidget *parent)
 
 MainWindow::~MainWindow() = default;
 
+void MainWindow::forceDisconnect()
+{
+    m_connectionManager->disconnectDevice();
+}
+
 void MainWindow::setupUi()
 {
     m_centralWidget = new QWidget(this);

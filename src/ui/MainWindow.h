@@ -38,6 +38,9 @@ public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override;
 
+    /** Called from aboutToQuit / signal handler — stops ncpd immediately. */
+    void forceDisconnect();
+
 private slots:
     void onDeviceArrived(const QString &port);
     void onDeviceConnected(PdaProfile *profile);

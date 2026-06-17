@@ -6,6 +6,8 @@
 #include <QTimer>
 #include <QFutureWatcher>
 
+class NcpdProcess;
+
 class PdaProfile;
 class PlpConnection;
 
@@ -56,7 +58,7 @@ private:
     void startNcpd(const QString &serialPort);
     void launchConnectWorker();
 
-    QProcess *m_ncpdProcess{nullptr};
+    NcpdProcess *m_ncpdProcess{nullptr};
     PlpConnection *m_connection{nullptr};
     PdaProfile *m_activeProfile{nullptr};
     QTimer *m_retryTimer{nullptr};

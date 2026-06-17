@@ -59,6 +59,15 @@ void FileManagerWidget::setupUi()
 
     connect(m_refreshBtn, &QPushButton::clicked, this, &FileManagerWidget::refreshDrives);
     connect(m_tree, &QTreeWidget::itemExpanded, this, &FileManagerWidget::onItemExpanded);
+    connect(m_tree, &QTreeWidget::currentItemChanged,
+            this, [this](QTreeWidgetItem *item) {
+        // Enable Get/Delete only when a file (not a drive root or directory) is selected
+        const bool isFile = item
+            && !item->data(0, Qt::UserRole + 1).toString().isEmpty()
+            && item->childCount() == 0;  // directories have a placeholder child
+        m_getBtn->setEnabled(isFile && m_connectionManager->isConnected());
+        m_deleteBtn->setEnabled(isFile && m_connectionManager->isConnected());
+    });
     connect(m_getBtn,    &QPushButton::clicked, this, &FileManagerWidget::onGetFile);
     connect(m_putBtn,    &QPushButton::clicked, this, &FileManagerWidget::onPutFile);
     connect(m_deleteBtn, &QPushButton::clicked, this, &FileManagerWidget::onDeleteFile);
@@ -77,8 +86,7 @@ void FileManagerWidget::onDeviceDisconnected()
     m_refreshBtn->setEnabled(false);
     m_getBtn->setEnabled(false);
     m_putBtn->setEnabled(false);
-    m_deleteBtn->setEnabled(false);
-    m_statusLabel->setText(tr("Not connected."));
+    m_deleteBtn->setEnabled(false);    m_statusLabel->setText(tr("Not connected."));
 }
 
 void FileManagerWidget::refreshDrives()
