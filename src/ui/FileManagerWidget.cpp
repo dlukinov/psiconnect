@@ -8,6 +8,7 @@
 #include "Enum.h"
 
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
@@ -206,34 +207,162 @@ void FileManagerWidget::onGetFile()
 
 void FileManagerWidget::onPutFile()
 {
-    const QString localPath = QFileDialog::getOpenFileName(this, tr("Select File to Copy"));
-    if (localPath.isEmpty()) return;
-
     RFSV *fs = m_connectionManager->connection()->rfsvHandle();
     if (!fs) return;
 
-    // Copy to C:\Documents\ on PDA
-    const QFileInfo fi(localPath);
-    const std::string remotePath =
-        std::string("C:\\Documents\\") + fi.fileName().toStdString();
+    // ── 1. Determine destination directory ───────────────────────────────────
+    QString destDir = currentRemoteDir();
 
+    if (destDir.isEmpty()) {
+        // Nothing selected in tree — pick the first writable drive as root,
+        // preferring M: (SIBO internal) then C: (EPOC internal).
+        // Collect available drive letters from the top-level tree items.
+        QStringList driveLetters;
+        for (int i = 0; i < m_tree->topLevelItemCount(); ++i) {
+            const QString dl = m_tree->topLevelItem(i)->data(0, Qt::UserRole).toString();
+            if (!dl.isEmpty()) driveLetters.append(dl);
+        }
+
+        // Preferred order: M (SIBO), C (EPOC), then alphabetical
+        auto pickWritable = [&](const QString &preferred) -> QString {
+            if (driveLetters.contains(preferred)
+                && isDriveWritable(preferred.at(0).toLatin1()))
+                return preferred + QStringLiteral(":\\");
+            return {};
+        };
+
+        destDir = pickWritable(QStringLiteral("M"));
+        if (destDir.isEmpty()) destDir = pickWritable(QStringLiteral("C"));
+        if (destDir.isEmpty()) {
+            for (const QString &dl : driveLetters) {
+                if (isDriveWritable(dl.at(0).toLatin1())) {
+                    destDir = dl + QStringLiteral(":\\");
+                    break;
+                }
+            }
+        }
+
+        if (destDir.isEmpty()) {
+            QMessageBox::warning(this, tr("No Writable Drive"),
+                tr("No writable drive was found on the connected device.\n"
+                   "All drives appear to be read-only."));
+            return;
+        }
+
+        const auto btn = QMessageBox::warning(this,
+            tr("No Directory Selected"),
+            tr("No directory is selected in the file browser.\n\n"
+               "The file will be uploaded to the root of drive %1\n"
+               "(%2)\n\n"
+               "Continue?")
+               .arg(destDir.left(2), destDir),
+            QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No);
+        if (btn != QMessageBox::Yes) return;
+    }
+
+    // ── 2. Check destination drive is writable ────────────────────────────────
+    // Extract drive letter from destDir (first character, e.g. 'M' from "M:\")
+    const char driveLetter = destDir.at(0).toUpper().toLatin1();
+    if (!isDriveWritable(driveLetter)) {
+        QMessageBox::warning(this, tr("Read-Only Drive"),
+            tr("Drive %1: is read-only (ROM or write-protected).\n"
+               "Please select a directory on a writable drive.")
+               .arg(QLatin1Char(driveLetter)));
+        return;
+    }
+
+    // ── 3. Choose local file ──────────────────────────────────────────────────
+    const QString localPath = QFileDialog::getOpenFileName(
+        this, tr("Select File to Upload to PDA"));
+    if (localPath.isEmpty()) return;
+
+    const QFileInfo fi(localPath);
+
+    // ── 4. Build remote path ──────────────────────────────────────────────────
+    // Psion paths use backslash. destDir already ends with '\'.
+    // Series 3 (SIBO) uses 8.3 filenames in practice but ncpd/rfsv handles
+    // longer names on EPOC; keep the name as-is and let the device reject it
+    // if it is too long.
+    QString remotePath = destDir + fi.fileName();
+    // Normalise separators (just in case Qt gave us forward slashes somehow)
+    remotePath.replace(QLatin1Char('/'), QLatin1Char('\\'));
+
+    // ── 5. Upload ─────────────────────────────────────────────────────────────
     m_progressBar->setVisible(true);
     m_progressBar->setValue(0);
-    m_statusLabel->setText(tr("Copying %1 to PDA\u2026").arg(fi.fileName()));
+    m_statusLabel->setText(tr("Uploading %1 to %2\u2026")
+                           .arg(fi.fileName(), remotePath));
 
-    const Enum<RFSV::errs> err = fs->copyToPsion(localPath.toStdString().c_str(),
-                                                  remotePath.c_str(), nullptr, nullptr);
+    const Enum<RFSV::errs> err = fs->copyToPsion(
+        localPath.toStdString().c_str(),
+        remotePath.toStdString().c_str(),
+        nullptr, nullptr);
+
     m_progressBar->setVisible(false);
+
     if (err == RFSV::E_PSI_GEN_NONE) {
-        m_statusLabel->setText(tr("Copied to %1").arg(
-            QString::fromStdString(remotePath)));
+        m_statusLabel->setText(tr("Uploaded to %1").arg(remotePath));
         refreshDrives();
     } else {
-        QMessageBox::warning(this, tr("Error"),
-            tr("Failed to copy file (error %1)").arg(
-                QString::fromStdString(err.toString())));
+        QMessageBox::warning(this, tr("Upload Failed"),
+            tr("Failed to upload %1 to %2\n\nError: %3")
+               .arg(fi.fileName(), remotePath,
+                    QString::fromStdString(err.toString())));
         m_statusLabel->clear();
     }
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+QString FileManagerWidget::currentRemoteDir() const
+{
+    const auto *item = m_tree->currentItem();
+    if (!item) return {};
+
+    // Drive root item: has Qt::UserRole = drive letter, no Qt::UserRole+1
+    const QString driveLetter = item->data(0, Qt::UserRole).toString();
+    if (!driveLetter.isEmpty())
+        return driveLetter.toUpper() + QStringLiteral(":\\");
+
+    // File or directory item: Qt::UserRole+1 = full path
+    const QString fullPath = item->data(0, Qt::UserRole + 1).toString();
+    if (fullPath.isEmpty()) return {};
+
+    // Directory items already end with '\'
+    if (fullPath.endsWith(QLatin1Char('\\')))
+        return fullPath;
+
+    // File item: strip filename to get directory
+    const int lastSep = fullPath.lastIndexOf(QLatin1Char('\\'));
+    if (lastSep >= 0)
+        return fullPath.left(lastSep + 1); // include the trailing '\'
+
+    return {};
+}
+
+bool FileManagerWidget::isDriveWritable(char driveLetter) const
+{
+    RFSV *fs = m_connectionManager->connection()->rfsvHandle();
+    if (!fs) return false;
+
+    Drive info;
+    if (fs->devinfo(driveLetter, info) != RFSV::E_PSI_GEN_NONE)
+        return false;  // can't query → assume not writable
+
+    // ROM media type
+    if (info.getMediaType() == MediaType::kROM)
+        return false;
+
+    // Drive attribute bit 1 = ROM
+    if (info.getDriveAttributes() & 0x2u)
+        return false;
+
+    // Media attribute bit 3 = write-protected
+    if (info.getMediaAttributes() & 0x8u)
+        return false;
+
+    return true;
 }
 
 void FileManagerWidget::onDeleteFile()

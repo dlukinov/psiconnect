@@ -40,6 +40,22 @@ private:
     void populateDrive(QTreeWidgetItem *driveItem, const QString &driveLetter);
     void populateDirectory(QTreeWidgetItem *parent, const QString &path);
 
+    /**
+     * Return the Psion remote directory to use as upload destination.
+     * Derived from the currently selected tree item:
+     *   - file item   → parent directory (everything before last '\')
+     *   - dir item    → the directory path itself
+     *   - drive item  → X:\ root
+     *   - nothing     → empty (caller must pick a default and warn)
+     */
+    QString currentRemoteDir() const;
+
+    /**
+     * Check whether the named drive (single letter, e.g. 'M') is writable.
+     * Returns false for ROM drives, ROM media type, or write-protected media.
+     */
+    bool isDriveWritable(char driveLetter) const;
+
     ConnectionManager *m_connectionManager;
 
     QTreeWidget  *m_tree;
