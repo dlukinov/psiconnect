@@ -2,7 +2,14 @@
 #include "core/PdaProfile.h"
 #include "core/ProfileManager.h"
 #include "core/ConnectionManager.h"
+#include "core/PlpConnection.h"
 
+#include "rpcs.h"
+#include "rfsv.h"
+#include "drive.h"
+#include "Enum.h"
+
+#include <QtConcurrent/QtConcurrentRun>
 #include <QLocale>
 
 #include <QGroupBox>
@@ -11,6 +18,7 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QVBoxLayout>
 
 DashboardWidget::DashboardWidget(ProfileManager *pm,
@@ -19,9 +27,12 @@ DashboardWidget::DashboardWidget(ProfileManager *pm,
     : QWidget(parent)
     , m_profileManager(pm)
     , m_connectionManager(cm)
+    , m_infoWatcher(new QFutureWatcher<DeviceInfoWidget::DeviceData>(this))
 {
     setupUi();
     refreshProfiles();
+    connect(m_infoWatcher, &QFutureWatcher<DeviceInfoWidget::DeviceData>::finished,
+            this, &DashboardWidget::onDeviceInfoReady);
 }
 
 void DashboardWidget::setupUi()
@@ -78,7 +89,14 @@ void DashboardWidget::setupUi()
     detailLayout->addWidget(m_statusLabel);
     detailLayout->addWidget(m_detailGroup);
     detailLayout->addLayout(btnRow);
-    detailLayout->addStretch();
+
+    // Scrollable device-info panel, shown after connect
+    auto *infoScroll = new QScrollArea(detailPanel);
+    infoScroll->setWidgetResizable(true);
+    infoScroll->setFrameShape(QFrame::NoFrame);
+    m_deviceInfoWidget = new DeviceInfoWidget;
+    infoScroll->setWidget(m_deviceInfoWidget);
+    detailLayout->addWidget(infoScroll, 1);
 
     root->addWidget(listPanel, 1);
     root->addWidget(detailPanel, 2);
@@ -175,11 +193,90 @@ void DashboardWidget::onDeviceConnected(PdaProfile *profile)
                            .arg(profile->name()));
     m_connectBtn->setEnabled(false);
     m_disconnectBtn->setEnabled(true);
+    fetchDeviceInfo();
 }
 
 void DashboardWidget::onDeviceDisconnected()
 {
+    m_deviceInfoWidget->clear();
     m_statusLabel->setText(tr("<span style='color:gray'>&#9679; Not connected</span>"));
     m_connectBtn->setEnabled(selectedProfile() != nullptr);
     m_disconnectBtn->setEnabled(false);
+}
+
+// ── Device info fetcher ───────────────────────────────────────────────────────
+
+static QString battStateStr(int s)
+{
+    switch (s) {
+    case RPCS::PSI_BATT_GOOD:    return QObject::tr("Good");
+    case RPCS::PSI_BATT_LOW:     return QObject::tr("Low");
+    case RPCS::PSI_BATT_VERYLOW: return QObject::tr("Very Low");
+    case RPCS::PSI_BATT_DEAD:    return QObject::tr("Dead");
+    default:                     return QObject::tr("Unknown");
+    }
+}
+
+static int battPercent(unsigned long voltage, unsigned long maxVoltage)
+{
+    if (maxVoltage == 0) return -1;
+    return qBound(0, static_cast<int>(voltage * 100 / maxVoltage), 100);
+}
+
+void DashboardWidget::fetchDeviceInfo()
+{
+    if (m_infoWatcher->isRunning()) return;
+
+    RPCS *rpc = m_connectionManager->connection()->rpcsHandle();
+    RFSV *fs  = m_connectionManager->connection()->rfsvHandle();
+    if (!rpc || !fs) return;
+
+    QFuture<DeviceInfoWidget::DeviceData> fut = QtConcurrent::run([rpc, fs]() {
+        DeviceInfoWidget::DeviceData d;
+
+        // ── Machine info ──────────────────────────────────────────────────────
+        RPCS::machineInfo mi{};
+        if (rpc->getMachineInfo(mi) == RFSV::E_PSI_GEN_NONE) {
+            d.machineName = QString::fromLatin1(mi.machineName);
+            d.machineType = QString::fromStdString(mi.machineType.toString());
+            d.romVersion  = QStringLiteral("%1.%2 (build %3)")
+                            .arg(mi.romMajor).arg(mi.romMinor).arg(mi.romBuild);
+            d.ramTotal    = mi.ramSize;
+            d.ramFree     = mi.ramFree;
+            d.ramDisk     = mi.ramDiskSize;
+
+            d.mainBattery.statusText    = battStateStr(mi.mainBatteryStatus);
+            d.mainBattery.percent       = battPercent(mi.mainBatteryVoltage,
+                                                      mi.mainBatteryMaxVoltage);
+            d.mainBattery.voltage       = mi.mainBatteryVoltage;
+            d.mainBattery.externalPower = mi.externalPower;
+
+            d.backupBattery.statusText  = battStateStr(mi.backupBatteryStatus);
+            d.backupBattery.percent     = battPercent(mi.backupBatteryVoltage,
+                                                      mi.backupBatteryMaxVoltage);
+        }
+
+        // ── Drive list ────────────────────────────────────────────────────────
+        std::vector<Drive> drives;
+        if (fs->drives(drives) == RFSV::E_PSI_GEN_NONE) {
+            for (auto &drv : drives) {
+                DeviceInfoWidget::DriveInfo di;
+                di.letter     = QString(QLatin1Char(drv.getDriveLetter()));
+                di.name       = QString::fromStdString(drv.getName());
+                di.totalBytes = drv.getSize();
+                di.freeBytes  = drv.getSpace();
+                di.isRam      = (drv.getMediaType() == MediaType::kRAM);
+                d.drives.append(di);
+            }
+        }
+
+        return d;
+    });
+
+    m_infoWatcher->setFuture(fut);
+}
+
+void DashboardWidget::onDeviceInfoReady()
+{
+    m_deviceInfoWidget->populate(m_infoWatcher->result());
 }

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QWidget>
+#include <QFutureWatcher>
+#include "DeviceInfoWidget.h"
 
 class ProfileManager;
 class ConnectionManager;
@@ -43,9 +45,11 @@ private slots:
     void onConnectClicked();
     void onEditClicked();
     void onDeleteClicked();
+    void onDeviceInfoReady();
 
 private:
     void setupUi();
+    void fetchDeviceInfo();
     PdaProfile* selectedProfile() const;
 
     ProfileManager    *m_profileManager;
@@ -59,4 +63,6 @@ private:
     QPushButton *m_editBtn;
     QPushButton *m_deleteBtn;
     QGroupBox   *m_detailGroup;
+    DeviceInfoWidget *m_deviceInfoWidget;
+    QFutureWatcher<DeviceInfoWidget::DeviceData> *m_infoWatcher;
 };

@@ -21,6 +21,7 @@ set(SOURCES
     ui/MainWindow.cpp
     ui/ProfileDialog.cpp
     ui/DashboardWidget.cpp
+    ui/DeviceInfoWidget.cpp
     ui/FileManagerWidget.cpp
     ui/OrganizerWidget.cpp
     ui/AppManagerWidget.cpp
