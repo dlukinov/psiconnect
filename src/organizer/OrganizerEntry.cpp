@@ -81,6 +81,24 @@ void AppointmentEntry::setLocation(const QString &loc)
     m_fields[QStringLiteral("location")] = loc;
 }
 
+// ── AnniversaryEntry ─────────────────────────────────────────────────────────
+
+AnniversaryEntry::AnniversaryEntry()
+{
+    m_type = Type::Anniversary;
+    m_uid  = QUuid::createUuid().toString(QUuid::WithoutBraces);
+}
+
+int AnniversaryEntry::baseYear() const
+{
+    return m_fields.value(QStringLiteral("baseYear"), 0).toInt();
+}
+
+void AnniversaryEntry::setBaseYear(int year)
+{
+    m_fields[QStringLiteral("baseYear")] = year;
+}
+
 // ── TodoEntry ─────────────────────────────────────────────────────────────────
 
 TodoEntry::TodoEntry()

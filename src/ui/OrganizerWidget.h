@@ -1,8 +1,10 @@
 #pragma once
 
 #include <QWidget>
+#include <QList>
 
 class ConnectionManager;
+class OrganizerEntry;
 
 QT_BEGIN_NAMESPACE
 class QTabWidget;
@@ -11,6 +13,7 @@ class QComboBox;
 class QPushButton;
 class QLabel;
 class QProgressBar;
+class QCalendarWidget;
 QT_END_NAMESPACE
 
 class OrganizerModel;
@@ -35,23 +38,34 @@ private slots:
     void onExportIcs();
     void onExportVcf();
     void onImportIcs();
+    void onCalendarDateChanged();
+    void onNewEvent();
+    void onDeleteSelected();
 
 private:
     void setupUi();
+    void refreshCalendarDayView();
 
     ConnectionManager *m_connectionManager;
     OrganizerModel    *m_contactsModel;
     OrganizerModel    *m_appointmentsModel;
     OrganizerModel    *m_todosModel;
+    OrganizerModel    *m_calendarDayModel;
 
     QTabWidget   *m_tabs;
     QTableView   *m_contactsView;
     QTableView   *m_appointmentsView;
     QTableView   *m_todosView;
+    QCalendarWidget *m_calendarWidget;
+    QTableView   *m_calendarDayView;
     QPushButton  *m_syncBtn;
     QPushButton  *m_exportIcsBtn;
     QPushButton  *m_exportVcfBtn;
     QPushButton  *m_importBtn;
+    QPushButton  *m_newEventBtn;
+    QPushButton  *m_deleteBtn;
     QLabel       *m_statusLabel;
     QProgressBar *m_progress;
+
+    QList<OrganizerEntry*> m_calendarEntries;
 };

@@ -82,6 +82,14 @@ public:
     void setLocation(const QString &loc);
 };
 
+class AnniversaryEntry : public OrganizerEntry
+{
+public:
+    AnniversaryEntry();
+    int baseYear() const;
+    void setBaseYear(int year);
+};
+
 class TodoEntry : public OrganizerEntry
 {
 public:
