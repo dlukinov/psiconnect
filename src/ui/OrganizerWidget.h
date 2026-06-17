@@ -57,7 +57,14 @@ private:
     void deleteFromModelSelection(QTableView *view, OrganizerModel *model);
     void deleteFromCalendarSelection();
     bool removeFromSourceModels(OrganizerEntry *entry);
-    bool pushLocalAgendaToDevice();
+    QString discoverSiboAgendaPath() const;
+    bool pushMergedSiboToDevice(const QString &remoteAgendaPath,
+                                const QList<OrganizerEntry*> &contacts,
+                                const QList<OrganizerEntry*> &appointments,
+                                const QList<OrganizerEntry*> &todos);
+    bool pushMergedEpocToDevice(const QList<OrganizerEntry*> &contacts,
+                                const QList<OrganizerEntry*> &appointments,
+                                const QList<OrganizerEntry*> &todos);
     SiboAgendaKind expectedSiboAgendaKind() const;
 
     ConnectionManager *m_connectionManager;

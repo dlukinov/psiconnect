@@ -11,6 +11,7 @@ set(SOURCES
     core/AppLibrary.cpp
     core/BackupManager.cpp
     core/LogBridge.cpp
+    core/OpenFileGuard.cpp
 
     # Organizer
     organizer/OrganizerEntry.cpp
@@ -49,6 +50,7 @@ set(HEADERS
     core/AppLibrary.h
     core/BackupManager.h
     core/LogBridge.h
+    core/OpenFileGuard.h
 
     organizer/OrganizerEntry.h
     organizer/SiboParser.h

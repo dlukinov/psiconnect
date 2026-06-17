@@ -6,13 +6,15 @@
 #include <QFile>
 #include <QDebug>
 #include <QtEndian>
+#include <QVector>
+
+#include <utility>
+#include <vector>
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SIBO DBF binary format constants
 // (Based on reverse-engineering documentation and plptools source)
 // ─────────────────────────────────────────────────────────────────────────────
-
-static constexpr quint16 SIBO_DBF_MAGIC = 0x1000;
 
 static constexpr quint16 SIBO_AGENDA_HEADER_MIN = 22;
 
@@ -103,6 +105,105 @@ static void appendRecord(QByteArray &out, quint8 type, const QByteArray &payload
     out.append(payload);
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// SIBO Data (DBF) file helpers (see docs/Psionics/dbf.fmt)
+//
+// A Data file is a 22-byte header (16-byte "OPLDatabaseFile" signature, version
+// words, header size) followed by records. The first record is a field
+// information record (type 2) listing the type of each field; field labels live
+// in a descriptive record (type 3, subrecord type 4); contact rows are type-1
+// data records whose fields are stored back-to-back with no separators.
+// ─────────────────────────────────────────────────────────────────────────────
+namespace {
+
+enum DbfFieldType : quint8 { DbfWord = 0, DbfLong = 1, DbfReal = 2, DbfQStr = 3 };
+
+// Fixed on-disk size of a non-qstr field, or -1 for a (variable length) qstr.
+int dbfFixedFieldSize(quint8 type)
+{
+    switch (type) {
+    case DbfWord: return 2;
+    case DbfLong: return 4;
+    case DbfReal: return 8;
+    default:      return -1;
+    }
+}
+
+struct DbfContactSchema {
+    QVector<quint8> fieldTypes;   // from the type-2 field information record
+    QStringList     labels;       // from descriptive subrecord type 4
+    int idxLast = -1, idxFirst = -1, idxPhone = -1, idxEmail = -1;
+};
+
+// Walk every record of a DBF file from headerSize onward, calling
+// fn(recordType, dataStart, dataLen) for each. Stops on malformed framing.
+template <typename Fn>
+void walkDbfRecords(const QByteArray &data, int headerSize, Fn fn)
+{
+    for (int pos = headerSize; pos + 2 <= data.size();) {
+        const quint16 h = readLe16(data, pos);
+        const quint8 t = static_cast<quint8>((h >> 12) & 0x0F);
+        const int len = h & 0x0FFF;
+        const int dataStart = pos + 2;
+        if (dataStart + len > data.size()) break;
+        fn(t, dataStart, len);
+        pos = dataStart + len;
+    }
+}
+
+// Read field labels (descriptive subrecord type 4) from a type-3 record's data
+// span and append them, in order, to labels.
+void readDbfLabels(const QByteArray &data, int start, int len, QStringList &labels)
+{
+    const int end = qMin(start + len, data.size());
+    for (int sp = start; sp + 2 <= end;) {
+        const quint16 sh = readLe16(data, sp);
+        const quint8 st = static_cast<quint8>((sh >> 12) & 0x0F);
+        const int slen = sh & 0x0FFF;
+        const int sdata = sp + 2;
+        if (sdata + slen > end) break;
+        if (st == 4) {
+            for (int lp = sdata; lp < sdata + slen;) {
+                int next = lp;
+                const QString label = readQStr(data, lp, &next);
+                if (next <= lp) break;
+                labels << label;
+                lp = next;
+            }
+        }
+        sp = sdata + slen;
+    }
+}
+
+// Map the file's fields onto the contact roles we model, by label. Falls back to
+// positional mapping (last, first, phone, email) when no label is recognised.
+void assignContactRoles(DbfContactSchema &s)
+{
+    for (int i = 0; i < s.labels.size(); ++i) {
+        const QString l = s.labels.at(i).toLower();
+        if (s.idxLast < 0 && (l.contains(QLatin1String("last")) || l.contains(QLatin1String("surname"))))
+            s.idxLast = i;
+        else if (s.idxFirst < 0 && (l.contains(QLatin1String("first")) || l.contains(QLatin1String("fore"))
+                                    || l == QLatin1String("name")))
+            s.idxFirst = i;
+        if (s.idxPhone < 0 && (l.contains(QLatin1String("tel")) || l.contains(QLatin1String("phone"))
+                               || l.contains(QLatin1String("mobile")) || l.contains(QLatin1String("work"))
+                               || l.contains(QLatin1String("home")) || l.contains(QLatin1String("fax"))))
+            s.idxPhone = i;
+        if (s.idxEmail < 0 && l.contains(QLatin1String("mail")))
+            s.idxEmail = i;
+    }
+    if (s.idxLast < 0 && s.idxFirst < 0 && s.idxPhone < 0 && s.idxEmail < 0) {
+        const int n = s.fieldTypes.isEmpty() ? 4 : s.fieldTypes.size();
+        if (n > 0) s.idxLast = 0;
+        if (n > 1) s.idxFirst = 1;
+        if (n > 2) s.idxPhone = 2;
+        if (n > 3) s.idxEmail = 3;
+    }
+}
+
+} // namespace
+
 SiboParser::SiboParser(QObject *parent)
     : QObject(parent)
 {}
@@ -148,42 +249,86 @@ bool SiboParser::parseContacts(const QString &filePath)
         return false;
     }
 
-    QDataStream ds(&f);
-    ds.setByteOrder(QDataStream::LittleEndian);
-
-    // Read DBF header
-    quint16 magic = 0;
-    ds >> magic;
-    if (magic != SIBO_DBF_MAGIC) {
-        m_errorString = tr("Invalid SIBO DBF magic in %1").arg(filePath);
+    const QByteArray data = f.readAll();
+    if (data.size() < 22) {
+        m_errorString = tr("Data file too small: %1").arg(filePath);
         return false;
     }
 
-    quint16 recordCount = 0;
-    ds >> recordCount;
+    const QByteArray sigDbf(SIG_DBF, static_cast<int>(sizeof(SIG_DBF) - 1));
+    if (!data.left(16).startsWith(sigDbf)) {
+        m_errorString = tr("Not a valid SIBO Data file (bad signature): %1").arg(filePath);
+        return false;
+    }
 
-    emit progressChanged(0, recordCount);
+    const int headerSize = static_cast<int>(readLe16(data, 18));
+    if (headerSize < 22 || headerSize > data.size()) {
+        m_errorString = tr("Invalid Data file header size in %1").arg(filePath);
+        return false;
+    }
 
-    // Each contact record in SIBO DATA.DBF is a sequence of
-    // length-prefixed strings: Last, First, Phone, ...
-    for (quint16 i = 0; i < recordCount; ++i) {
-        quint16 recLen = 0;
-        ds >> recLen;
-        if (ds.status() != QDataStream::Ok) break;
+    // Pass 1: collect the field schema (field info + labels) and the positions
+    // of the type-1 data records. The schema records may follow the data, so the
+    // entries can only be decoded once the whole file has been scanned.
+    DbfContactSchema schema;
+    std::vector<std::pair<int, int>> dataRecords;
+    walkDbfRecords(data, headerSize, [&](quint8 t, int dataStart, int len) {
+        if (t == 2 && schema.fieldTypes.isEmpty()) {
+            for (int i = 0; i < len; ++i)
+                schema.fieldTypes.append(static_cast<quint8>(data.at(dataStart + i)));
+        } else if (t == 3) {
+            readDbfLabels(data, dataStart, len, schema.labels);
+        } else if (t == 1) {
+            dataRecords.emplace_back(dataStart, len);
+        }
+    });
+    assignContactRoles(schema);
 
-        const QByteArray recData = f.read(recLen);
-        if (recData.size() < recLen) break;
+    // Pass 2: decode each data record into fields, mapping the recognised roles
+    // onto the contact and keeping every raw field so a later writeback can
+    // reconstruct the record without losing unmodelled columns.
+    emit progressChanged(0, static_cast<int>(dataRecords.size()));
+    int done = 0;
+    for (const auto &dr : dataRecords) {
+        const int dpos = dr.first;
+        const int dend = dr.first + dr.second;
+        const int declared = schema.fieldTypes.size();
+
+        QVariantList rawFields;
+        QStringList values;
+        int fp = dpos;
+        for (int fi = 0; fp < dend && (declared == 0 || fi < declared); ++fi) {
+            const quint8 ft = (declared == 0) ? quint8(DbfQStr) : schema.fieldTypes.at(fi);
+            const int fixed = dbfFixedFieldSize(ft);
+            QByteArray raw;
+            QString val;
+            if (fixed < 0) { // qstr: length byte + Latin-1 chars
+                const int l = static_cast<quint8>(data.at(fp));
+                const int total = qMin(1 + l, dend - fp);
+                raw = data.mid(fp, total);
+                val = QString::fromLatin1(data.mid(fp + 1, qMax(0, total - 1)));
+                fp += total;
+            } else {
+                raw = data.mid(fp, qMin(fixed, dend - fp));
+                fp += fixed;
+            }
+            rawFields.append(raw);
+            values.append(val);
+        }
+
+        auto roleValue = [&](int idx) {
+            return (idx >= 0 && idx < values.size()) ? values.at(idx) : QString();
+        };
 
         auto *contact = new ContactEntry();
-        // Parse null-delimited fields within the record
-        const QList<QByteArray> fields = recData.split('\0');
-        if (fields.size() > 0) contact->setLastName(QString::fromLatin1(fields[0]));
-        if (fields.size() > 1) contact->setFirstName(QString::fromLatin1(fields[1]));
-        if (fields.size() > 2) contact->setPhone(QString::fromLatin1(fields[2]));
-        if (fields.size() > 3) contact->setEmail(QString::fromLatin1(fields[3]));
+        contact->setLastName(roleValue(schema.idxLast));
+        contact->setFirstName(roleValue(schema.idxFirst));
+        contact->setPhone(roleValue(schema.idxPhone));
+        contact->setEmail(roleValue(schema.idxEmail));
+        contact->setField(QStringLiteral("siboDbfRawFields"), rawFields);
 
         m_entries.push_back(std::unique_ptr<OrganizerEntry>(contact));
-        emit progressChanged(i + 1, recordCount);
+        emit progressChanged(++done, static_cast<int>(dataRecords.size()));
     }
 
     return true;
@@ -472,10 +617,116 @@ bool SiboParser::parseAgenda(const QString &filePath)
     return true;
 }
 
+bool SiboParser::writeContacts(const QString &filePath,
+                               const QList<OrganizerEntry*> &contacts,
+                               const QString &templatePath)
+{
+    m_errorString.clear();
+
+    // DATA.DBF is an ordinary Data-application database, not a bespoke contacts
+    // format. As with the agenda, the file's header, field-information record and
+    // descriptive records are preserved from the freshly-downloaded original and
+    // only the type-1 data records are regenerated, so the database schema (field
+    // count, types and labels) stays intact and the device still recognises it.
+    QByteArray templateData;
+    {
+        const QString src = templatePath.isEmpty() ? filePath : templatePath;
+        QFile tf(src);
+        if (tf.open(QIODevice::ReadOnly))
+            templateData = tf.readAll();
+    }
+    if (templateData.size() < 22) {
+        m_errorString = tr("Cannot rewrite Data file without a valid template.");
+        return false;
+    }
+
+    const QByteArray sigDbf(SIG_DBF, static_cast<int>(sizeof(SIG_DBF) - 1));
+    if (!templateData.left(16).startsWith(sigDbf)) {
+        m_errorString = tr("Template is not a valid SIBO Data file (bad signature).");
+        return false;
+    }
+
+    const int headerSize = static_cast<int>(readLe16(templateData, 18));
+    if (headerSize < 22 || headerSize > templateData.size()) {
+        m_errorString = tr("Invalid Data file header size in template.");
+        return false;
+    }
+
+    // Preserve the header and copy through every non-data record; capture the
+    // field schema so contact fields can be placed in the correct columns.
+    QByteArray out = templateData.left(headerSize);
+    DbfContactSchema schema;
+    walkDbfRecords(templateData, headerSize, [&](quint8 t, int dataStart, int len) {
+        if (t == 2 && schema.fieldTypes.isEmpty()) {
+            for (int i = 0; i < len; ++i)
+                schema.fieldTypes.append(static_cast<quint8>(templateData.at(dataStart + i)));
+        } else if (t == 3) {
+            readDbfLabels(templateData, dataStart, len, schema.labels);
+        }
+        if (t != 0 && t != 1)
+            out.append(templateData.mid(dataStart - 2, 2 + len));
+    });
+
+    if (schema.fieldTypes.isEmpty()) {
+        m_errorString = tr("Template Data file has no field information record.");
+        return false;
+    }
+    assignContactRoles(schema);
+
+    const int fieldCount = schema.fieldTypes.size();
+    auto isRole = [&](int fi) {
+        return fi == schema.idxLast || fi == schema.idxFirst
+               || fi == schema.idxPhone || fi == schema.idxEmail;
+    };
+    auto roleString = [&](OrganizerEntry *e, int fi) -> QString {
+        if (fi == schema.idxLast)  return e->field(QStringLiteral("lastName")).toString();
+        if (fi == schema.idxFirst) return e->field(QStringLiteral("firstName")).toString();
+        if (fi == schema.idxPhone) return e->field(QStringLiteral("phone")).toString();
+        if (fi == schema.idxEmail) return e->field(QStringLiteral("email")).toString();
+        return QString();
+    };
+
+    for (OrganizerEntry *entry : contacts) {
+        if (!entry || entry->type() != OrganizerEntry::Type::Contact) continue;
+
+        const QVariantList raw = entry->field(QStringLiteral("siboDbfRawFields")).toList();
+
+        QByteArray rec;
+        for (int fi = 0; fi < fieldCount; ++fi) {
+            const quint8 ft = schema.fieldTypes.at(fi);
+            const int fixed = dbfFixedFieldSize(ft);
+            if (ft == DbfQStr && isRole(fi)) {
+                rec.append(writeQStr(roleString(entry, fi)));  // edited field
+            } else if (fi < raw.size()) {
+                rec.append(raw.at(fi).toByteArray());          // preserve original
+            } else if (fixed < 0) {
+                rec.append('\0');                              // empty qstr
+            } else {
+                rec.append(QByteArray(fixed, '\0'));           // zero numeric field
+            }
+        }
+        if (rec.size() > 0x0FFF) rec.truncate(0x0FFF);
+        appendRecord(out, 1, rec);
+    }
+
+    QFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        m_errorString = tr("Cannot write %1: %2").arg(filePath, file.errorString());
+        return false;
+    }
+    if (file.write(out) != out.size()) {
+        m_errorString = tr("Failed to write complete Data file %1").arg(filePath);
+        return false;
+    }
+
+    return true;
+}
+
 bool SiboParser::writeAgenda(const QString &filePath,
                              const QList<OrganizerEntry*> &appointments,
                              const QList<OrganizerEntry*> &todos,
-                             AgendaVariant variant)
+                             AgendaVariant variant,
+                             const QString &templatePath)
 {
     m_errorString.clear();
 
@@ -484,26 +735,66 @@ bool SiboParser::writeAgenda(const QString &filePath,
         return false;
     }
 
-    QByteArray out;
+    // A valid SIBO Agenda file carries more than a header plus entries: the
+    // Agenda app relies on the field-information record (Series 3t) and, on the
+    // 3a/3c/Siena, mandatory descriptive records (types 10-13) plus to-do list
+    // definitions (type 9). These cannot be reliably synthesised, so we use the
+    // freshly-downloaded original as a template: keep its header and every
+    // system record, and replace only the entry records.
+    QByteArray templateData;
+    {
+        const QString src = templatePath.isEmpty() ? filePath : templatePath;
+        QFile tf(src);
+        if (tf.open(QIODevice::ReadOnly))
+            templateData = tf.readAll();
+    }
+    if (templateData.size() < SIBO_AGENDA_HEADER_MIN) {
+        m_errorString = tr("Cannot rewrite agenda without a valid template file.");
+        return false;
+    }
+
+    const int headerSize = static_cast<int>(readLe16(templateData, 18));
+    if (headerSize < SIBO_AGENDA_HEADER_MIN || headerSize > templateData.size()) {
+        m_errorString = tr("Invalid agenda header in template file.");
+        return false;
+    }
+
+    // Preserve the original header verbatim (signature + version numbers).
+    QByteArray out = templateData.left(headerSize);
+
+    // Record types we regenerate from the merged entries; everything else
+    // (field info, to-do lists, descriptive records, anonymous data) is copied
+    // through unchanged.
+    auto isEntryType = [variant](quint8 t) {
+        if (variant == AgendaVariant::Series3t)
+            return t == 1;        // 3t entries are all type 1
+        return t >= 1 && t <= 5;  // 3a entries (1-4) plus repeat info (5)
+    };
+
+    // Walk the template: copy system records through, and capture the first
+    // to-do list's internal code so regenerated to-dos attach to a real list.
+    quint8 todoListCode = 0;
+    bool haveTodoList = false;
+    for (int pos = headerSize; pos + 2 <= templateData.size();) {
+        const quint16 recHeader = readLe16(templateData, pos);
+        const quint8 recType = static_cast<quint8>((recHeader >> 12) & 0x0F);
+        const int recLen = recHeader & 0x0FFF;
+        if (pos + 2 + recLen > templateData.size()) break;
+
+        if (variant != AgendaVariant::Series3t
+            && recType == 9 && recLen >= 2 && !haveTodoList) {
+            // Type 9 to-do list definition, offset 1: internal list code.
+            todoListCode = static_cast<quint8>(templateData.at(pos + 2 + 1));
+            haveTodoList = true;
+        }
+
+        if (recType != 0 && !isEntryType(recType))
+            out.append(templateData.mid(pos, 2 + recLen));
+
+        pos += 2 + recLen;
+    }
 
     if (variant == AgendaVariant::Series3t) {
-        out.resize(22);
-        out.fill('\0');
-        const QByteArray sig(SIG_DBF, static_cast<int>(sizeof(SIG_DBF) - 1));
-        out.replace(0, sig.size(), sig);
-        out[15] = '\0';
-        qToLittleEndian<quint16>(0x0300, reinterpret_cast<uchar*>(out.data() + 16));
-        qToLittleEndian<quint16>(22, reinterpret_cast<uchar*>(out.data() + 18));
-        qToLittleEndian<quint16>(0x0300, reinterpret_cast<uchar*>(out.data() + 20));
-
-        QByteArray fieldInfo;
-        fieldInfo.append('\0');
-        fieldInfo.append('\0');
-        fieldInfo.append('\0');
-        fieldInfo.append('\0');
-        fieldInfo.append('\3');
-        appendRecord(out, 2, fieldInfo);
-
         int dayNotePosition = 0x8000;
         int todoPosition = 0;
 
@@ -550,25 +841,7 @@ bool SiboParser::writeAgenda(const QString &filePath,
             rec.append(writeQStr(entry->summary()));
             appendRecord(out, 1, rec);
         }
-
-        QByteArray settings;
-        appendLe16(settings, 8 * 60);
-        appendLe16(settings, 30);
-        appendLe16(settings, 0);
-        appendLe16(settings, 15);
-        appendLe16(settings, 8 * 60);
-        settings.append(':');
-        settings.append('\0');
-        appendRecord(out, 3, settings);
     } else {
-        out.resize(22);
-        out.fill('\0');
-        const QByteArray sig(SIG_AGENDA_3A, static_cast<int>(sizeof(SIG_AGENDA_3A) - 1));
-        out.replace(0, sig.size(), sig);
-        qToLittleEndian<quint16>(0x0300, reinterpret_cast<uchar*>(out.data() + 16));
-        qToLittleEndian<quint16>(22, reinterpret_cast<uchar*>(out.data() + 18));
-        qToLittleEndian<quint16>(0x0000, reinterpret_cast<uchar*>(out.data() + 20));
-
         for (OrganizerEntry *entry : appointments) {
             if (!entry) continue;
             QByteArray rec;
@@ -578,9 +851,12 @@ bool SiboParser::writeAgenda(const QString &filePath,
             const bool isAllDay = isAnniv || (appt && appt->isAllDay());
 
             const quint16 day = dateToSiboDay(entry->startDateTime().date());
-            quint8 attrs = 0x1F;
-            quint8 entryCode = static_cast<quint8>(entry->field(QStringLiteral("siboEntryCode")).toUInt() & 0xFF);
-            quint8 style = static_cast<quint8>(entry->field(QStringLiteral("siboStyle")).toUInt() & 0xFF);
+            // attrs bits: 0=single, 1=pending, 2=show in year view, 3=no alarm
+            // part, 4=no memo part. 0x1F = a single, pending entry with neither
+            // an alarm nor a memo part following.
+            const quint8 attrs = 0x1F;
+            const quint8 entryCode = static_cast<quint8>(entry->field(QStringLiteral("siboEntryCode")).toUInt() & 0xFF);
+            const quint8 style = static_cast<quint8>(entry->field(QStringLiteral("siboStyle")).toUInt() & 0xFF);
 
             if (isAnniv) {
                 appendLe16(rec, day);
@@ -627,19 +903,24 @@ bool SiboParser::writeAgenda(const QString &filePath,
             if (!entry) continue;
             auto *todo = dynamic_cast<TodoEntry*>(entry);
             QByteArray rec;
-            quint8 attrs = 0x1D;
-            if (todo && todo->isCompleted()) attrs &= static_cast<quint8>(~0x02);
-            appendLe16(rec, 0xFFFF);
-            appendLe16(rec, 0);
+            // Bit 1 (pending) must be SET for an active to-do; it is cleared
+            // only when the item is crossed out (completed). The old code used
+            // 0x1D, which left bit 1 clear and made every to-do read back as
+            // completed.
+            quint8 attrs = 0x1F;
+            if (todo && todo->isCompleted())
+                attrs &= static_cast<quint8>(~0x02);
+            appendLe16(rec, 0xFFFF);                       // undated display day
+            appendLe16(rec, 0);                            // time
             rec.append(static_cast<char>(attrs));
-            rec.append('\0');
-            appendLe16(rec, 0xFFFF);
-            rec.append('\0');
+            rec.append('\0');                              // entry code
+            appendLe16(rec, 0xFFFF);                       // day to be done by
+            rec.append(static_cast<char>(todoListCode));   // internal to-do list code
             const int priority = qBound(1, todo ? todo->priority() : 5, 16);
-            rec.append(static_cast<char>((priority - 1) & 0x0F));
+            rec.append(static_cast<char>((priority - 1) & 0x0F)); // priority-1 (bits 0-3)
             appendLe32(rec, manualOrder);
             manualOrder += 100;
-            rec.append('\0');
+            rec.append('\0');                              // text style
             rec.append(writeQStr(entry->summary()));
             appendRecord(out, 4, rec);
         }

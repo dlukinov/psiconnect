@@ -41,10 +41,33 @@ public:
      * @return List of parsed entries (caller does not own pointers).
      */
     QList<OrganizerEntry*> parse(const QString &filePath);
+    /**
+     * Rewrite a Data (contacts) DBF file, preserving the original's header,
+     * field-information record and descriptive records and replacing only the
+     * data records. @p templatePath is the freshly-downloaded original used as
+     * the schema template (if empty, @p filePath is read before being
+     * overwritten). A valid template is required: the field layout cannot be
+     * synthesised from scratch.
+     */
+    bool writeContacts(const QString &filePath,
+                       const QList<OrganizerEntry*> &contacts,
+                       const QString &templatePath);
+    /**
+     * Rewrite an Agenda file, preserving the original's header and all system /
+     * descriptive records and replacing only the entry records.
+     * @param filePath     Destination path (overwritten).
+     * @param templatePath The freshly-downloaded original agenda file used as a
+     *                     structural template. Must be a valid agenda file; if
+     *                     empty, @p filePath is read as the template before it is
+     *                     overwritten. A valid template is required because the
+     *                     mandatory descriptive records (types 9-13) cannot be
+     *                     reliably synthesised from scratch.
+     */
     bool writeAgenda(const QString &filePath,
                      const QList<OrganizerEntry*> &appointments,
                      const QList<OrganizerEntry*> &todos,
-                     AgendaVariant variant);
+                     AgendaVariant variant,
+                     const QString &templatePath);
 
     QString errorString() const;
     AgendaVariant detectedAgendaVariant() const;

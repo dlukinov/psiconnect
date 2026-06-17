@@ -3,4 +3,10 @@
     <!-- Add icon files here as they are created -->
     <!-- Example: <file>icons/psion3.svg</file> -->
 </qresource>
+<qresource prefix="/server">
+    <!-- SIBO remote command server image (bin/SYS$RPCS.IMG), embedded into the
+         binary and uploaded to M:\SYS$RPCS.IMG when the device has no RPCS
+         service. Sourced directly from bin/ so there is only one copy. -->
+    <file alias="SYS$RPCS.IMG">../../bin/SYS$RPCS.IMG</file>
+</qresource>
 </RCC>

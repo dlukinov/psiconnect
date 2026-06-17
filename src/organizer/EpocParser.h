@@ -29,6 +29,11 @@ public:
      * @param filePath  Path to the local (already-downloaded) file.
      */
     QList<OrganizerEntry*> parse(const QString &filePath);
+    bool writeContactsDb(const QString &filePath,
+                         const QList<OrganizerEntry*> &contacts);
+    bool writeAgenda(const QString &filePath,
+                     const QList<OrganizerEntry*> &appointments,
+                     const QList<OrganizerEntry*> &todos);
 
     QString errorString() const;
 

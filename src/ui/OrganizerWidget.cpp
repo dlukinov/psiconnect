@@ -1,6 +1,7 @@
 #include "OrganizerWidget.h"
 #include "core/ConnectionManager.h"
 #include "core/PlpConnection.h"
+#include "core/OpenFileGuard.h"
 #include "core/PdaProfile.h"
 #include "organizer/OrganizerModel.h"
 #include "organizer/OrganizerEntry.h"
@@ -9,9 +10,11 @@
 #include "organizer/VCalExporter.h"
 
 #include "rfsv.h"
+#include "rpcs.h"
 #include "Enum.h"
 
 #include <QDir>
+#include <QFile>
 #include <QCalendarWidget>
 #include <QComboBox>
 #include <QFileDialog>
@@ -25,6 +28,8 @@
 #include <QTableView>
 #include <QVBoxLayout>
 #include <QHeaderView>
+#include <QMap>
+#include <QSet>
 
 static OrganizerEntry *cloneOrganizerEntry(const OrganizerEntry *src)
 {
@@ -60,6 +65,207 @@ static OrganizerEntry *cloneOrganizerEntry(const OrganizerEntry *src)
     return dst;
 }
 
+static QString canonicalDateTime(const QDateTime &dt)
+{
+    if (!dt.isValid()) return QStringLiteral("-");
+    return dt.toUTC().toString(Qt::ISODateWithMs);
+}
+
+static QString normalizedText(const QString &s)
+{
+    return s.simplified().toLower();
+}
+
+static QString entryIdentityKey(const OrganizerEntry *e)
+{
+    if (!e) return QStringLiteral("null");
+
+    switch (e->type()) {
+    case OrganizerEntry::Type::Contact: {
+        const QString first = normalizedText(e->field(QStringLiteral("firstName")).toString());
+        const QString last = normalizedText(e->field(QStringLiteral("lastName")).toString());
+        const QString phone = normalizedText(e->field(QStringLiteral("phone")).toString());
+        const QString email = normalizedText(e->field(QStringLiteral("email")).toString());
+        return QStringLiteral("contact|%1|%2|%3|%4")
+            .arg(last, first, phone, email);
+    }
+    case OrganizerEntry::Type::Todo:
+        return QStringLiteral("todo|%1|%2")
+            .arg(normalizedText(e->summary()), e->startDateTime().date().toString(Qt::ISODate));
+    case OrganizerEntry::Type::Appointment:
+    case OrganizerEntry::Type::Anniversary:
+        return QStringLiteral("event|%1|%2")
+            .arg(normalizedText(e->summary()), e->startDateTime().date().toString(Qt::ISODate));
+    default:
+        return QStringLiteral("%1|%2")
+            .arg(OrganizerEntry::typeToString(e->type()), normalizedText(e->summary()));
+    }
+}
+
+static QString entryPayloadFingerprint(const OrganizerEntry *e)
+{
+    if (!e) return QStringLiteral("null");
+
+    QStringList parts;
+    parts << OrganizerEntry::typeToString(e->type())
+          << normalizedText(e->summary())
+          << normalizedText(e->description())
+          << canonicalDateTime(e->startDateTime())
+          << canonicalDateTime(e->endDateTime());
+
+    const QVariantMap fields = e->fields();
+    for (auto it = fields.constBegin(); it != fields.constEnd(); ++it) {
+        QString value;
+        const QVariant v = it.value();
+        if (v.canConvert<QDateTime>()) {
+            const QDateTime dt = v.toDateTime();
+            value = canonicalDateTime(dt);
+        } else {
+            value = v.toString();
+        }
+        parts << (it.key() + QLatin1Char('=') + value);
+    }
+
+    return parts.join(QStringLiteral("|"));
+}
+
+static QString entryToText(const OrganizerEntry *e)
+{
+    if (!e) return QStringLiteral("(null)");
+
+    QString t;
+    t += QObject::tr("Type: %1\n").arg(OrganizerEntry::typeToString(e->type()));
+    t += QObject::tr("Summary: %1\n").arg(e->summary());
+    t += QObject::tr("Start: %1\n").arg(e->startDateTime().isValid()
+                                          ? e->startDateTime().toString(Qt::ISODate)
+                                          : QObject::tr("(none)"));
+    t += QObject::tr("End: %1\n").arg(e->endDateTime().isValid()
+                                        ? e->endDateTime().toString(Qt::ISODate)
+                                        : QObject::tr("(none)"));
+    t += QObject::tr("Description: %1\n").arg(e->description());
+
+    const QVariantMap fields = e->fields();
+    if (!fields.isEmpty()) {
+        t += QObject::tr("Fields:\n");
+        for (auto it = fields.constBegin(); it != fields.constEnd(); ++it) {
+            t += QStringLiteral("  %1 = %2\n").arg(it.key(), it.value().toString());
+        }
+    }
+
+    return t;
+}
+
+enum class ConflictChoice {
+    Local,
+    Device,
+    Cancel
+};
+
+static ConflictChoice askConflictChoice(QWidget *parent,
+                                        const QString &groupName,
+                                        const OrganizerEntry *local,
+                                        const OrganizerEntry *device)
+{
+    QMessageBox box(parent);
+    box.setIcon(QMessageBox::Warning);
+    box.setWindowTitle(QObject::tr("Sync Conflict"));
+    box.setText(QObject::tr("A conflicting %1 record was found.").arg(groupName));
+    box.setInformativeText(QObject::tr("Choose which version to keep on both app and device."));
+    box.setDetailedText(QObject::tr("Local:\n%1\n\nDevice:\n%2")
+                            .arg(entryToText(local), entryToText(device)));
+
+    QPushButton *useLocal = box.addButton(QObject::tr("Use App Version"), QMessageBox::AcceptRole);
+    QPushButton *useDevice = box.addButton(QObject::tr("Use Device Version"), QMessageBox::ActionRole);
+    QPushButton *cancel = box.addButton(QMessageBox::Cancel);
+    box.setDefaultButton(useLocal);
+    box.exec();
+
+    if (box.clickedButton() == useLocal) return ConflictChoice::Local;
+    if (box.clickedButton() == useDevice) return ConflictChoice::Device;
+    Q_UNUSED(cancel);
+    return ConflictChoice::Cancel;
+}
+
+struct MergeStats {
+    int conflictCount{0};
+    int chosenLocal{0};
+    int chosenDevice{0};
+};
+
+static QList<OrganizerEntry*> cloneEntries(const QList<OrganizerEntry*> &src)
+{
+    QList<OrganizerEntry*> out;
+    out.reserve(src.size());
+    for (const OrganizerEntry *e : src) {
+        OrganizerEntry *c = cloneOrganizerEntry(e);
+        if (c) out.append(c);
+    }
+    return out;
+}
+
+static bool mergeEntryLists(QWidget *parent,
+                            const QString &groupName,
+                            const QList<OrganizerEntry*> &localEntries,
+                            const QList<OrganizerEntry*> &deviceEntries,
+                            QList<OrganizerEntry*> *mergedOut,
+                            MergeStats *statsOut)
+{
+    if (!mergedOut || !statsOut) return false;
+
+    mergedOut->clear();
+    *statsOut = MergeStats{};
+
+    QMap<QString, QList<OrganizerEntry*>> localByKey;
+    QMap<QString, QList<OrganizerEntry*>> deviceByKey;
+
+    for (OrganizerEntry *e : localEntries) {
+        localByKey[entryIdentityKey(e)].append(e);
+    }
+    for (OrganizerEntry *e : deviceEntries) {
+        deviceByKey[entryIdentityKey(e)].append(e);
+    }
+
+    QSet<QString> allKeys;
+    for (auto it = localByKey.constBegin(); it != localByKey.constEnd(); ++it) allKeys.insert(it.key());
+    for (auto it = deviceByKey.constBegin(); it != deviceByKey.constEnd(); ++it) allKeys.insert(it.key());
+
+    for (const QString &key : allKeys) {
+        QList<OrganizerEntry*> localGroup = localByKey.value(key);
+        QList<OrganizerEntry*> deviceGroup = deviceByKey.value(key);
+
+        const int pairCount = qMin(localGroup.size(), deviceGroup.size());
+        for (int i = 0; i < pairCount; ++i) {
+            OrganizerEntry *local = localGroup.at(i);
+            OrganizerEntry *device = deviceGroup.at(i);
+
+            if (entryPayloadFingerprint(local) == entryPayloadFingerprint(device)) {
+                mergedOut->append(local);
+                continue;
+            }
+
+            statsOut->conflictCount++;
+            const ConflictChoice choice = askConflictChoice(parent, groupName, local, device);
+            if (choice == ConflictChoice::Cancel) {
+                return false;
+            }
+            if (choice == ConflictChoice::Local) {
+                statsOut->chosenLocal++;
+                mergedOut->append(local);
+            } else {
+                statsOut->chosenDevice++;
+                mergedOut->append(device);
+            }
+        }
+
+        for (int i = pairCount; i < localGroup.size(); ++i)
+            mergedOut->append(localGroup.at(i));
+        for (int i = pairCount; i < deviceGroup.size(); ++i)
+            mergedOut->append(deviceGroup.at(i));
+    }
+
+    return true;
+}
+
 OrganizerWidget::OrganizerWidget(ConnectionManager *cm, QWidget *parent)
     : QWidget(parent)
     , m_connectionManager(cm)
@@ -78,7 +284,7 @@ void OrganizerWidget::setupUi()
     root->setContentsMargins(12, 12, 12, 12);
 
     auto *globalToolbar = new QHBoxLayout;
-    m_syncBtn      = new QPushButton(tr("Sync from PDA"), this);
+    m_syncBtn      = new QPushButton(tr("Sync"), this);
     m_exportIcsBtn = new QPushButton(tr("Export .ics"), this);
     m_exportVcfBtn = new QPushButton(tr("Export .vcf"), this);
     m_importBtn    = new QPushButton(tr("Import .ics"), this);
@@ -276,7 +482,7 @@ void OrganizerWidget::setupUi()
 void OrganizerWidget::onDeviceConnected()
 {
     m_syncBtn->setEnabled(true);
-    m_statusLabel->setText(tr("Connected. Press 'Sync from PDA' to load organizer data."));
+    m_statusLabel->setText(tr("Connected. Press 'Sync' to synchronize organizer data."));
 }
 
 void OrganizerWidget::onDeviceDisconnected()
@@ -294,67 +500,157 @@ void OrganizerWidget::onDeviceDisconnected()
 
 void OrganizerWidget::onSyncOrganizer()
 {
-    RFSV *fs = m_connectionManager->connection()->rfsvHandle();
+    auto *conn = m_connectionManager ? m_connectionManager->connection() : nullptr;
+    RFSV *fs = conn ? conn->rfsvHandle() : nullptr;
     if (!fs) return;
 
     auto *profile = m_connectionManager->activeProfile();
     if (!profile) return;
 
     const bool isSibo = (profile->platform() == PsionPlatform::SIBO);
+
+    // SIBO Agenda documents live in the \AGN directory with a .AGN extension and
+    // are user-named, so the file must be discovered rather than assumed. (The
+    // \DAT\*.DBF convention is for the Data app's contacts database, not Agenda.)
+    QString siboAgendaRemote;
+    if (isSibo) {
+        siboAgendaRemote = discoverSiboAgendaPath();
+        if (siboAgendaRemote.isEmpty()) {
+            QMessageBox::warning(this,
+                                 tr("Organizer Sync"),
+                                 tr("No Agenda (.AGN) file was found in \\AGN on the device.\n"
+                                    "Open the Agenda app on the Psion at least once to create one, "
+                                    "then try again."));
+            m_statusLabel->setText(tr("No Agenda file found on device."));
+            return;
+        }
+    }
+
+    QStringList relevantFiles;
+    if (isSibo) {
+        relevantFiles << siboAgendaRemote
+                      << QStringLiteral("M:\\DAT\\DATA.DBF");
+    } else {
+        relevantFiles << QStringLiteral("C:\\System\\Data\\Calendar")
+                      << QStringLiteral("C:\\System\\Data\\Contacts.cdb");
+    }
+
+    QString preflightError;
+    if (!OpenFileGuard::promptAndClose(this,
+                                       conn,
+                                       tr("Organizer Sync"),
+                                       relevantFiles,
+                                       &preflightError)) {
+        if (!preflightError.isEmpty()) m_statusLabel->setText(preflightError);
+        return;
+    }
+
     const QString tmpDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation)
                            + QLatin1String("/psiconnect-sync");
     QDir().mkpath(tmpDir);
 
     m_progress->setVisible(true);
-    m_progress->setValue(10);
-    if (isSibo && m_calendarDirty) {
-        m_statusLabel->setText(tr("Uploading local agenda edits to device…"));
-        if (!pushLocalAgendaToDevice()) {
-            m_progress->setVisible(false);
-            return;
-        }
-    }
-
+    m_progress->setValue(5);
     m_statusLabel->setText(tr("Downloading organizer files…"));
 
-    // Download the organizer DB files
     QList<QPair<QString, QString>> filesToSync;
     if (isSibo) {
+        // The local temp file keeps the AGENDA.DBF name so SiboParser's
+        // filename-based dispatch routes it to the agenda parser; only the
+        // remote source path differs per device.
         filesToSync = {
-            { QStringLiteral("M:\\DAT\\DATA.DBF"),   tmpDir + QLatin1String("/DATA.DBF")   },
-            { QStringLiteral("M:\\DAT\\AGENDA.DBF"), tmpDir + QLatin1String("/AGENDA.DBF") },
+            { QStringLiteral("M:\\DAT\\DATA.DBF"), tmpDir + QLatin1String("/DATA.DBF")   },
+            { siboAgendaRemote,                    tmpDir + QLatin1String("/AGENDA.DBF") },
         };
     } else {
         filesToSync = {
-            { QStringLiteral("C:\\System\\Data\\Contacts.cdb"),
-              tmpDir + QLatin1String("/Contacts.cdb") },
-            { QStringLiteral("C:\\System\\Data\\Calendar"),
-              tmpDir + QLatin1String("/Calendar") },
+            { QStringLiteral("C:\\System\\Data\\Contacts.cdb"), tmpDir + QLatin1String("/Contacts.cdb") },
+            { QStringLiteral("C:\\System\\Data\\Calendar"),     tmpDir + QLatin1String("/Calendar") },
         };
     }
 
-    QList<OrganizerEntry*> allContacts, allAppointments, allTodos;
+    QList<OrganizerEntry*> deviceContacts;
+    QList<OrganizerEntry*> deviceAppointments;
+    QList<OrganizerEntry*> deviceTodos;
 
     for (int i = 0; i < filesToSync.size(); ++i) {
-        const auto &[remote, local] = filesToSync[i];
+        const QString remote = filesToSync.at(i).first;
+        const QString local = filesToSync.at(i).second;
         const QByteArray remotePath = remote.toLocal8Bit();
         const QByteArray localPath = local.toLocal8Bit();
-        const auto copyErr = fs->copyFromPsion(remotePath.constData(),
-                                               localPath.constData(),
-                                               nullptr,
-                                               nullptr);
-        if (static_cast<int>(copyErr) != 0) {
-            m_statusLabel->setText(tr("Failed to download %1 (error %2)")
-                                       .arg(remote)
-                                       .arg(static_cast<int>(copyErr)));
+
+        auto copyErr = fs->copyFromPsion(remotePath.constData(),
+                                         localPath.constData(),
+                                         nullptr,
+                                         nullptr);
+
+        // E_PSI_FILE_LOCKED (-40) means the file is still open on the device —
+        // the preflight guard missed it. Run the close flow for this file and
+        // retry once instead of surfacing a raw error code.
+        if (copyErr == RFSV::E_PSI_FILE_LOCKED) {
+            // Best effort: ask the device to close the owning app for us. This
+            // only works when the SIBO RPCS service is available; on devices
+            // without it every RPCS call returns E_PSI_FILE_DISC and this is a
+            // no-op, so we fall through to the manual retry below.
+            QString lockError;
+            if (!OpenFileGuard::promptAndClose(this, conn, tr("Organizer Sync"),
+                                               QStringList{remote}, &lockError)) {
+                m_progress->setVisible(false);
+                m_statusLabel->setText(lockError.isEmpty()
+                                       ? tr("Sync canceled: %1 is open on the device.").arg(remote)
+                                       : lockError);
+                return;
+            }
+            copyErr = fs->copyFromPsion(remotePath.constData(),
+                                        localPath.constData(),
+                                        nullptr,
+                                        nullptr);
+
+            // Still locked — the device can't close it for us. Ask the user to
+            // close the app on the Psion itself and retry, rather than aborting.
+            while (copyErr == RFSV::E_PSI_FILE_LOCKED) {
+                m_statusLabel->setText(tr("%1 is open on the device.").arg(remote));
+                const int ans = QMessageBox::warning(this, tr("Organizer Sync"),
+                    tr("%1 is open on the device and could not be closed automatically.\n\n"
+                       "Close the app using it on the Psion (its data file is shown in the "
+                       "app's title), then choose Retry.").arg(remote),
+                    QMessageBox::Retry | QMessageBox::Cancel, QMessageBox::Retry);
+                if (ans != QMessageBox::Retry) {
+                    m_progress->setVisible(false);
+                    m_statusLabel->setText(tr("Sync canceled: %1 is open on the device.").arg(remote));
+                    return;
+                }
+                copyErr = fs->copyFromPsion(remotePath.constData(),
+                                            localPath.constData(),
+                                            nullptr,
+                                            nullptr);
+            }
+        }
+
+        // E_PSI_FILE_NXIST (-33): the file simply doesn't exist on the device
+        // (never created, or deleted by the user). That's not a sync failure —
+        // treat it as "no data of this kind on the device" and carry on. Drop any
+        // stale local copy so it can't be reused as a writeback template.
+        if (copyErr == RFSV::E_PSI_FILE_NXIST) {
+            QFile::remove(local);
+            m_progress->setValue(25 + i * 20);
             continue;
         }
-        m_progress->setValue(20 + i * 20);
+
+        if (static_cast<int>(copyErr) != 0) {
+            m_progress->setVisible(false);
+            const QString detail = (copyErr == RFSV::E_PSI_FILE_LOCKED)
+                ? tr("%1 is still open on the device. Close the app holding it and try again.").arg(remote)
+                : tr("Failed to download %1 (error %2)").arg(remote).arg(static_cast<int>(copyErr));
+            m_statusLabel->setText(detail);
+            QMessageBox::warning(this, tr("Sync Failed"), detail);
+            return;
+        }
 
         if (isSibo) {
             SiboParser parser;
             const QList<OrganizerEntry*> entries = parser.parse(local);
-            if (remote.endsWith(QLatin1String("AGENDA.DBF"))) {
+            if (local.endsWith(QLatin1String("AGENDA.DBF"))) {
                 switch (parser.detectedAgendaVariant()) {
                 case SiboParser::AgendaVariant::Series3t:
                     m_lastSiboAgendaKind = SiboAgendaKind::Series3t;
@@ -367,49 +663,114 @@ void OrganizerWidget::onSyncOrganizer()
                 }
             }
 
-            for (auto *parsed : entries) {
+            for (OrganizerEntry *parsed : entries) {
                 OrganizerEntry *e = cloneOrganizerEntry(parsed);
                 if (!e) continue;
-
                 switch (e->type()) {
-                case OrganizerEntry::Type::Contact:     allContacts.append(e);      break;
+                case OrganizerEntry::Type::Contact:     deviceContacts.append(e);      break;
                 case OrganizerEntry::Type::Appointment:
-                case OrganizerEntry::Type::Anniversary: allAppointments.append(e);  break;
-                case OrganizerEntry::Type::Todo:        allTodos.append(e);         break;
+                case OrganizerEntry::Type::Anniversary: deviceAppointments.append(e);  break;
+                case OrganizerEntry::Type::Todo:        deviceTodos.append(e);         break;
                 default: break;
                 }
             }
         } else {
             EpocParser parser;
             const QList<OrganizerEntry*> entries = parser.parse(local);
-            for (auto *parsed : entries) {
+            for (OrganizerEntry *parsed : entries) {
                 OrganizerEntry *e = cloneOrganizerEntry(parsed);
                 if (!e) continue;
-
                 switch (e->type()) {
-                case OrganizerEntry::Type::Contact:     allContacts.append(e);      break;
+                case OrganizerEntry::Type::Contact:     deviceContacts.append(e);      break;
                 case OrganizerEntry::Type::Appointment:
-                case OrganizerEntry::Type::Anniversary: allAppointments.append(e);  break;
-                case OrganizerEntry::Type::Todo:        allTodos.append(e);         break;
+                case OrganizerEntry::Type::Anniversary: deviceAppointments.append(e);  break;
+                case OrganizerEntry::Type::Todo:        deviceTodos.append(e);         break;
                 default: break;
                 }
             }
         }
+
+        m_progress->setValue(25 + i * 20);
     }
 
-    m_contactsModel->setEntries(allContacts);
-    m_appointmentsModel->setEntries(allAppointments);
-    m_todosModel->setEntries(allTodos);
-    m_calendarEntries = allAppointments;
-    for (auto *todo : allTodos)
+    const QList<OrganizerEntry*> localContacts = cloneEntries(m_contactsModel->entries());
+    const QList<OrganizerEntry*> localAppointments = cloneEntries(m_appointmentsModel->entries());
+    const QList<OrganizerEntry*> localTodos = cloneEntries(m_todosModel->entries());
+
+    MergeStats contactStats;
+    MergeStats appointmentStats;
+    MergeStats todoStats;
+
+    QList<OrganizerEntry*> mergedContacts;
+    QList<OrganizerEntry*> mergedAppointments;
+    QList<OrganizerEntry*> mergedTodos;
+
+    m_statusLabel->setText(tr("Merging organizer data…"));
+    if (!mergeEntryLists(this,
+                         tr("contact"),
+                         localContacts,
+                         deviceContacts,
+                         &mergedContacts,
+                         &contactStats)
+        || !mergeEntryLists(this,
+                            tr("appointment"),
+                            localAppointments,
+                            deviceAppointments,
+                            &mergedAppointments,
+                            &appointmentStats)
+        || !mergeEntryLists(this,
+                            tr("todo"),
+                            localTodos,
+                            deviceTodos,
+                            &mergedTodos,
+                            &todoStats)) {
+        m_progress->setVisible(false);
+        m_statusLabel->setText(tr("Sync canceled during conflict resolution."));
+        return;
+    }
+
+    m_progress->setValue(75);
+
+    if (isSibo) {
+        m_statusLabel->setText(tr("Uploading merged organizer data to device…"));
+        if (!pushMergedSiboToDevice(siboAgendaRemote, mergedContacts, mergedAppointments, mergedTodos)) {
+            m_progress->setVisible(false);
+            return;
+        }
+    } else {
+        m_statusLabel->setText(tr("Uploading merged organizer data to device…"));
+        if (!pushMergedEpocToDevice(mergedContacts, mergedAppointments, mergedTodos)) {
+            m_progress->setVisible(false);
+            return;
+        }
+    }
+
+    m_contactsModel->setEntries(mergedContacts);
+    m_appointmentsModel->setEntries(mergedAppointments);
+    m_todosModel->setEntries(mergedTodos);
+
+    m_calendarEntries = mergedAppointments;
+    for (OrganizerEntry *todo : mergedTodos)
         m_calendarEntries.append(todo);
+
     refreshCalendarDayView();
     m_calendarDirty = false;
 
+    const int totalConflicts = contactStats.conflictCount
+                               + appointmentStats.conflictCount
+                               + todoStats.conflictCount;
+
     m_progress->setValue(100);
     m_progress->setVisible(false);
-    m_statusLabel->setText(tr("Synced: %1 contacts, %2 appointments, %3 todos.")
-        .arg(allContacts.size()).arg(allAppointments.size()).arg(allTodos.size()));
+
+    QString status = tr("Synced (merged): %1 contacts, %2 appointments, %3 todos.")
+                         .arg(mergedContacts.size())
+                         .arg(mergedAppointments.size())
+                         .arg(mergedTodos.size());
+    if (totalConflicts > 0) {
+        status += tr(" Resolved conflicts: %1.").arg(totalConflicts);
+    }
+    m_statusLabel->setText(status);
 }
 
 void OrganizerWidget::onExportIcs()
@@ -620,7 +981,55 @@ void OrganizerWidget::refreshCalendarDayView()
     m_calendarDayModel->setEntries(dayEntries);
 }
 
-bool OrganizerWidget::pushLocalAgendaToDevice()
+QString OrganizerWidget::discoverSiboAgendaPath() const
+{
+    auto *conn = m_connectionManager ? m_connectionManager->connection() : nullptr;
+    RFSV *fs = conn ? conn->rfsvHandle() : nullptr;
+    if (!fs) return {};
+
+    // Series 3/3a/3c/Siena Agenda documents live in the standard \AGN directory
+    // with a .AGN extension (docs/Psionics/agenda3a.fmt; "Directory names,
+    // standard" in ProgrammingPsionComputers.pdf). The filename is chosen by the
+    // user, so scan instead of assuming one. Check the internal drive first, then
+    // SSD slots.
+    static const char *agnDirs[] = {
+        "M:\\AGN\\", "C:\\AGN\\", "A:\\AGN\\", "B:\\AGN\\"
+    };
+
+    QStringList found;
+    for (const char *dirPath : agnDirs) {
+        PlpDir entries;
+        if (fs->dir(dirPath, entries) != RFSV::E_PSI_GEN_NONE) continue;
+        for (PlpDirent &entry : entries) {
+            if ((entry.getAttr() & RFSV::PSI_A_DIR) != 0) continue;
+            const QString name = QString::fromStdString(entry.getName()).trimmed();
+            if (name.toUpper().endsWith(QLatin1String(".AGN")))
+                found << (QLatin1String(dirPath) + name);
+        }
+    }
+
+    if (found.isEmpty()) return {};
+    if (found.size() == 1) return found.first();
+
+    // Multiple agenda files exist: prefer the one the Agenda app currently has
+    // open (that is the document the user is actually editing).
+    if (RPCS *rpcs = conn->rpcsHandle()) {
+        for (const QString &path : found) {
+            char owner[256] = {0};
+            const QByteArray bytes = path.toLocal8Bit();
+            if (rpcs->fuser(bytes.constData(), owner, sizeof(owner)) == RFSV::E_PSI_GEN_NONE
+                && owner[0] != '\0') {
+                return path;
+            }
+        }
+    }
+    return found.first();
+}
+
+bool OrganizerWidget::pushMergedSiboToDevice(const QString &remoteAgendaPath,
+                                             const QList<OrganizerEntry*> &contacts,
+                                             const QList<OrganizerEntry*> &appointments,
+                                             const QList<OrganizerEntry*> &todos)
 {
     auto *profile = m_connectionManager->activeProfile();
     auto *conn = m_connectionManager->connection();
@@ -630,6 +1039,7 @@ bool OrganizerWidget::pushLocalAgendaToDevice()
                            + QLatin1String("/psiconnect-sync");
     QDir().mkpath(tmpDir);
     const QString localAgenda = tmpDir + QLatin1String("/AGENDA.DBF");
+    const QString localContacts = tmpDir + QLatin1String("/DATA.DBF");
 
     SiboParser parser;
     SiboParser::AgendaVariant variant = SiboParser::AgendaVariant::Unknown;
@@ -645,28 +1055,110 @@ bool OrganizerWidget::pushLocalAgendaToDevice()
         break;
     }
 
-    if (!parser.writeAgenda(localAgenda,
-                            m_appointmentsModel->entries(),
-                            m_todosModel->entries(),
-                            variant)) {
-        QMessageBox::warning(this, tr("Agenda Upload Failed"), parser.errorString());
+    QStringList skipped;
+
+    // Writeback preserves each file's structure from the freshly-downloaded
+    // original (the local temp copy). If that template is absent — the device
+    // file didn't exist and the download was skipped — we can't build a valid
+    // file from scratch, so skip that one rather than failing the whole sync.
+    if (QFile::exists(localContacts)) {
+        if (!parser.writeContacts(localContacts, contacts, localContacts)) {
+            QMessageBox::warning(this, tr("Contacts Upload Failed"), parser.errorString());
+            return false;
+        }
+        const QByteArray localContactsPath = localContacts.toLocal8Bit();
+        auto contactsErr = conn->rfsvHandle()->copyToPsion(
+            localContactsPath.constData(), "M:\\DAT\\DATA.DBF", nullptr, nullptr);
+        if (static_cast<int>(contactsErr) != 0) {
+            QMessageBox::warning(this,
+                                 tr("Contacts Upload Failed"),
+                                 tr("Failed to upload DATA.DBF to device (error %1)").arg(static_cast<int>(contactsErr)));
+            return false;
+        }
+    } else {
+        skipped << QStringLiteral("M:\\DAT\\DATA.DBF");
+    }
+
+    if (QFile::exists(localAgenda)) {
+        // localAgenda doubles as the structural template: writeAgenda reads it
+        // fully before overwriting it.
+        if (!parser.writeAgenda(localAgenda, appointments, todos, variant, localAgenda)) {
+            QMessageBox::warning(this, tr("Agenda Upload Failed"), parser.errorString());
+            return false;
+        }
+        const QByteArray localAgendaPath = localAgenda.toLocal8Bit();
+        const QByteArray remoteAgendaBytes = remoteAgendaPath.toLocal8Bit();
+        auto err = conn->rfsvHandle()->copyToPsion(
+            localAgendaPath.constData(), remoteAgendaBytes.constData(), nullptr, nullptr);
+        if (static_cast<int>(err) != 0) {
+            QMessageBox::warning(this,
+                                 tr("Agenda Upload Failed"),
+                                 tr("Failed to upload agenda to device (error %1)").arg(static_cast<int>(err)));
+            return false;
+        }
+    } else {
+        skipped << remoteAgendaPath;
+    }
+
+    if (!skipped.isEmpty()) {
+        QMessageBox::information(this, tr("Organizer Sync"),
+            tr("These files don't exist on the device and were not written "
+               "(create them in the matching app first):\n%1").arg(skipped.join(QLatin1Char('\n'))));
+    }
+
+    return true;
+}
+
+bool OrganizerWidget::pushMergedEpocToDevice(const QList<OrganizerEntry*> &contacts,
+                                             const QList<OrganizerEntry*> &appointments,
+                                             const QList<OrganizerEntry*> &todos)
+{
+    auto *conn = m_connectionManager->connection();
+    if (!conn || !conn->rfsvHandle()) return false;
+
+    const QString tmpDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation)
+                           + QLatin1String("/psiconnect-sync");
+    QDir().mkpath(tmpDir);
+    const QString localContacts = tmpDir + QLatin1String("/Contacts.cdb");
+    const QString localCalendar = tmpDir + QLatin1String("/Calendar");
+
+    EpocParser parser;
+    if (!parser.writeContactsDb(localContacts, contacts)) {
+        QMessageBox::warning(this, tr("Contacts Upload Failed"), parser.errorString());
+        return false;
+    }
+    if (!parser.writeAgenda(localCalendar, appointments, todos)) {
+        QMessageBox::warning(this, tr("Calendar Upload Failed"), parser.errorString());
         return false;
     }
 
-    const QByteArray localAgendaPath = localAgenda.toLocal8Bit();
-    auto err = conn->rfsvHandle()->copyToPsion(
-        localAgendaPath.constData(),
-        "M:\\DAT\\AGENDA.DBF",
+    const QByteArray localContactsPath = localContacts.toLocal8Bit();
+    const QByteArray localCalendarPath = localCalendar.toLocal8Bit();
+
+    auto contactsErr = conn->rfsvHandle()->copyToPsion(
+        localContactsPath.constData(),
+        "C:\\System\\Data\\Contacts.cdb",
         nullptr,
         nullptr);
-    if (static_cast<int>(err) != 0) {
+    if (static_cast<int>(contactsErr) != 0) {
         QMessageBox::warning(this,
-                             tr("Agenda Upload Failed"),
-                             tr("Failed to upload AGENDA.DBF to device (error %1)").arg(static_cast<int>(err)));
+                             tr("Contacts Upload Failed"),
+                             tr("Failed to upload Contacts.cdb to device (error %1)").arg(static_cast<int>(contactsErr)));
         return false;
     }
 
-    m_calendarDirty = false;
+    auto calendarErr = conn->rfsvHandle()->copyToPsion(
+        localCalendarPath.constData(),
+        "C:\\System\\Data\\Calendar",
+        nullptr,
+        nullptr);
+    if (static_cast<int>(calendarErr) != 0) {
+        QMessageBox::warning(this,
+                             tr("Calendar Upload Failed"),
+                             tr("Failed to upload Calendar to device (error %1)").arg(static_cast<int>(calendarErr)));
+        return false;
+    }
+
     return true;
 }
 

@@ -22,6 +22,11 @@ ConnectionManager::ConnectionManager(QObject *parent)
     connect(m_connection, &PlpConnection::disconnected, this, [this]() {
         emit deviceDisconnected();
     });
+
+    // Surface RPCS-server bootstrap progress (uploaded from a worker thread) in
+    // the UI status area.
+    connect(m_connection, &PlpConnection::rpcsServerProgress,
+            this, &ConnectionManager::statusMessage);
 }
 
 ConnectionManager::~ConnectionManager()
@@ -102,7 +107,19 @@ void ConnectionManager::launchConnectWorker()
     // Run the blocking TCP+NCP$INFO exchange in a thread pool thread
     // so the Qt event loop (and therefore the GUI) stays responsive.
     QFuture<bool> future = QtConcurrent::run([this]() {
-        return m_connection->connect();
+        if (!m_connection->connect())
+            return false;
+
+        // Bring the SIBO remote command service online right after connecting
+        // (uploads M:\SYS$RPCS.IMG when the device has no RPCS server). Doing it
+        // here — on the worker thread, before deviceConnected fires — means every
+        // feature that needs RPCS (process list, owner/extended device info, open
+        // file detection) has it ready. Best-effort: a failure doesn't abort the
+        // connection, since RFSV-only features still work.
+        if (!m_connection->ensureRpcsServer())
+            qWarning() << "ConnectionManager: RPCS service unavailable —"
+                       << m_connection->errorString();
+        return true;
     });
     m_connectWatcher->setFuture(future);
 }

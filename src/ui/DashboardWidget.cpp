@@ -4,6 +4,7 @@
 #include "core/ConnectionManager.h"
 #include "core/PlpConnection.h"
 #include "core/BackupManager.h"
+#include "core/OpenFileGuard.h"
 #include "BackupConfigDialog.h"
 #include "BackupSelectionDialog.h"
 #include "BackupTransferDialog.h"
@@ -26,6 +27,46 @@
 #include <QVBoxLayout>
 #include <QDir>
 #include <QTimer>
+
+namespace {
+
+void collectRemoteFilesRecursive(RFSV *fs, const QString &remotePath, QStringList *out)
+{
+    if (!fs || !out) return;
+
+    PlpDir entries;
+    const QByteArray pathBytes = remotePath.toLocal8Bit();
+    if (fs->dir(pathBytes.constData(), entries) != RFSV::E_PSI_GEN_NONE) return;
+
+    for (PlpDirent &entry : entries) {
+        const QString name = QString::fromStdString(entry.getName()).trimmed();
+        if (name.isEmpty() || name == QLatin1String(".") || name == QLatin1String("..")) {
+            continue;
+        }
+
+        const QString childPath = remotePath + QLatin1Char('\\') + name;
+        const bool isDir = (entry.getAttr() & RFSV::PSI_A_DIR) != 0;
+        if (isDir) {
+            collectRemoteFilesRecursive(fs, childPath, out);
+        } else {
+            out->append(childPath);
+        }
+    }
+}
+
+QStringList enumerateBackupRemoteFiles(RFSV *fs, const QStringList &drives)
+{
+    QStringList files;
+    for (const QString &d : drives) {
+        const QString drive = d.trimmed().left(1).toUpper();
+        if (drive.isEmpty()) continue;
+        collectRemoteFilesRecursive(fs, drive + QLatin1String(":\\"), &files);
+    }
+    files.removeDuplicates();
+    return files;
+}
+
+}
 
 DashboardWidget::DashboardWidget(ProfileManager *pm,
                                   ConnectionManager *cm,
@@ -335,6 +376,11 @@ void DashboardWidget::onBackupClicked()
     }
 
     const QDateTime now = QDateTime::currentDateTime();
+    const QStringList remoteFiles = enumerateBackupRemoteFiles(fs, profile->backupDrives());
+    QString preflightError;
+    if (!OpenFileGuard::promptAndClose(this, m_connectionManager->connection(), tr("Backup"), remoteFiles, &preflightError)) {
+        return;
+    }
     const QString backupRoot = BackupManager::backupRootPath(profile);
     const QString dirName = BackupManager::backupDirectoryName(profile->name(), now);
     const QString backupDir = backupRoot + QLatin1Char('/') + dirName;

@@ -46,12 +46,30 @@ public:
     /** Access to the RPCS (remote process/system) handle. nullptr when not connected. */
     RPCS* rpcsHandle() const;
 
+    /**
+     * Whether the RPCS (remote command) service actually responds. On SIBO the
+     * handle can exist yet every command returns E_PSI_FILE_DISC because the
+     * device has no SYS$RPCS server running, so this sends a real command.
+     */
+    bool rpcsAvailable() const;
+
+    /**
+     * Ensure the SIBO RPCS server is running. If RPCS isn't responding, upload
+     * the bundled server image to M:\SYS$RPCS.IMG (via RFSV) and reconnect so the
+     * device loads it. No-op (returns true) on EPOC or when RPCS already works.
+     * Returns true if RPCS is available afterwards.
+     */
+    bool ensureRpcsServer();
+
     QString errorString() const;
 
 signals:
     void connected();
     void disconnected();
     void errorOccurred(const QString &message);
+
+    /** Progress messages while bootstrapping the RPCS server (uploading image). */
+    void rpcsServerProgress(const QString &message);
 
 private:
     bool m_connected{false};

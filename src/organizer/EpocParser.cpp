@@ -20,6 +20,22 @@ static QDateTime epocTimeToDateTime(quint64 epocMicroseconds)
     return QDateTime::fromSecsSinceEpoch(unixSec, Qt::UTC);
 }
 
+static quint64 dateTimeToEpocMicros(const QDateTime &dt)
+{
+    const QDateTime utc = dt.isValid() ? dt.toUTC() : QDateTime::currentDateTimeUtc();
+    const qint64 unixSec = utc.toSecsSinceEpoch();
+    const qint64 epocSec = unixSec + EPOC_EPOCH_OFFSET_S;
+    if (epocSec < 0) return 0;
+    return static_cast<quint64>(epocSec) * 1000000ULL
+           + static_cast<quint64>(qMax(0, utc.time().msec())) * 1000ULL;
+}
+
+static void appendUtf16Le(QByteArray &out, const QString &value)
+{
+    QByteArray raw(reinterpret_cast<const char*>(value.utf16()), value.size() * 2);
+    out.append(raw);
+}
+
 static constexpr quint32 EPOC_CDB_MAGIC = 0x10000037U;
 
 EpocParser::EpocParser(QObject *parent)
@@ -36,7 +52,7 @@ QList<OrganizerEntry*> EpocParser::parse(const QString &filePath)
 
     if (lower.contains(QLatin1String("contacts")))
         ok = parseContactsDb(filePath);
-    else if (lower.contains(QLatin1String("agenda")))
+    else if (lower.contains(QLatin1String("agenda")) || lower.contains(QLatin1String("calendar")))
         ok = parseAgenda(filePath);
     else {
         m_errorString = tr("Unknown EPOC file type: %1").arg(filePath);
@@ -52,6 +68,156 @@ QList<OrganizerEntry*> EpocParser::parse(const QString &filePath)
 }
 
 QString EpocParser::errorString() const { return m_errorString; }
+
+bool EpocParser::writeContactsDb(const QString &filePath,
+                                 const QList<OrganizerEntry*> &contacts)
+{
+    m_errorString.clear();
+
+    QFile f(filePath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        m_errorString = tr("Cannot write %1: %2").arg(filePath, f.errorString());
+        return false;
+    }
+
+    QDataStream ds(&f);
+    ds.setByteOrder(QDataStream::LittleEndian);
+
+    QByteArray records;
+    quint32 recordCount = 0;
+
+    for (OrganizerEntry *entry : contacts) {
+        if (!entry || entry->type() != OrganizerEntry::Type::Contact) continue;
+
+        QByteArray rec;
+        auto appendField = [&rec](quint8 tag, const QString &value) {
+            if (value.isEmpty()) return;
+            QByteArray payload;
+            appendUtf16Le(payload, value);
+            rec.append(static_cast<char>(tag));
+            const quint16 len = static_cast<quint16>(qMin(payload.size(), 0xFFFF));
+            rec.append(static_cast<char>(len & 0xFF));
+            rec.append(static_cast<char>((len >> 8) & 0xFF));
+            rec.append(payload.left(len));
+        };
+
+        appendField(0x01, entry->field(QStringLiteral("lastName")).toString());
+        appendField(0x02, entry->field(QStringLiteral("firstName")).toString());
+        appendField(0x06, entry->field(QStringLiteral("phone")).toString());
+        appendField(0x0E, entry->field(QStringLiteral("email")).toString());
+
+        ds.device()->seek(ds.device()->size());
+        if (rec.isEmpty()) {
+            continue;
+        }
+
+        const quint32 recLen = static_cast<quint32>(rec.size());
+        records.append(reinterpret_cast<const char*>(&recLen), sizeof(recLen));
+        records.append(rec);
+        ++recordCount;
+    }
+
+    ds << static_cast<quint32>(EPOC_CDB_MAGIC);
+    ds << recordCount;
+    if (f.write(records) != records.size()) {
+        m_errorString = tr("Failed to write complete contacts DB %1").arg(filePath);
+        return false;
+    }
+
+    return true;
+}
+
+bool EpocParser::writeAgenda(const QString &filePath,
+                             const QList<OrganizerEntry*> &appointments,
+                             const QList<OrganizerEntry*> &todos)
+{
+    m_errorString.clear();
+
+    QFile f(filePath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        m_errorString = tr("Cannot write %1: %2").arg(filePath, f.errorString());
+        return false;
+    }
+
+    QDataStream ds(&f);
+    ds.setByteOrder(QDataStream::LittleEndian);
+
+    QByteArray records;
+    quint32 recordCount = 0;
+
+    for (OrganizerEntry *entry : appointments) {
+        if (!entry) continue;
+        if (entry->type() != OrganizerEntry::Type::Appointment
+            && entry->type() != OrganizerEntry::Type::Anniversary) {
+            continue;
+        }
+
+        QByteArray rec;
+        QDataStream rs(&rec, QIODevice::WriteOnly);
+        rs.setByteOrder(QDataStream::LittleEndian);
+
+        const QDateTime start = entry->startDateTime().isValid()
+                                ? entry->startDateTime()
+                                : QDateTime::currentDateTimeUtc();
+        const QDateTime end = entry->endDateTime().isValid()
+                              ? entry->endDateTime()
+                              : start.addSecs(1800);
+
+        rs << static_cast<quint64>(dateTimeToEpocMicros(start));
+        rs << static_cast<quint64>(dateTimeToEpocMicros(end));
+
+        const QString summary = entry->summary();
+        const quint16 sumLen = static_cast<quint16>(qMin(summary.size(), 0xFFFF));
+        rs << sumLen;
+        appendUtf16Le(rec, summary.left(sumLen));
+
+        const quint8 entryType = 0x01;
+        const quint32 recLen = static_cast<quint32>(rec.size());
+        records.append(static_cast<char>(entryType));
+        records.append(reinterpret_cast<const char*>(&recLen), sizeof(recLen));
+        records.append(rec);
+        ++recordCount;
+    }
+
+    for (OrganizerEntry *entry : todos) {
+        if (!entry || entry->type() != OrganizerEntry::Type::Todo) continue;
+
+        QByteArray rec;
+        QDataStream rs(&rec, QIODevice::WriteOnly);
+        rs.setByteOrder(QDataStream::LittleEndian);
+
+        const int prio = entry->field(QStringLiteral("priority")).toInt();
+        const bool done = entry->field(QStringLiteral("completed")).toBool();
+        rs << static_cast<quint8>(qBound(0, prio, 9));
+        rs << static_cast<quint8>(done ? 1 : 0);
+
+        const QString summary = entry->summary();
+        const quint16 sumLen = static_cast<quint16>(qMin(summary.size(), 0xFFFF));
+        rs << sumLen;
+        appendUtf16Le(rec, summary.left(sumLen));
+
+        const quint8 entryType = 0x04;
+        const quint32 recLen = static_cast<quint32>(rec.size());
+        records.append(static_cast<char>(entryType));
+        records.append(reinterpret_cast<const char*>(&recLen), sizeof(recLen));
+        records.append(rec);
+        ++recordCount;
+    }
+
+    QByteArray header(32, '\0');
+    if (f.write(header) != header.size()) {
+        m_errorString = tr("Failed to write agenda header to %1").arg(filePath);
+        return false;
+    }
+
+    ds << recordCount;
+    if (f.write(records) != records.size()) {
+        m_errorString = tr("Failed to write complete agenda file %1").arg(filePath);
+        return false;
+    }
+
+    return true;
+}
 
 bool EpocParser::parseContactsDb(const QString &filePath)
 {
