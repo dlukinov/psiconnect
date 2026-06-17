@@ -23,8 +23,39 @@
 #include <QVBoxLayout>
 #include <QStandardPaths>
 #include <QDir>
+#include <QDateTime>
 
 #include <algorithm>
+
+namespace {
+
+QString formatAttributes(uint32_t attr)
+{
+    QStringList flags;
+    if (attr & RFSV::PSI_A_DIR)        flags << QStringLiteral("DIR");
+    if (attr & RFSV::PSI_A_RDONLY)     flags << QStringLiteral("R");
+    if (attr & RFSV::PSI_A_HIDDEN)     flags << QStringLiteral("H");
+    if (attr & RFSV::PSI_A_SYSTEM)     flags << QStringLiteral("S");
+    if (attr & RFSV::PSI_A_ARCHIVE)    flags << QStringLiteral("A");
+    if (attr & RFSV::PSI_A_VOLUME)     flags << QStringLiteral("VOL");
+    if (attr & RFSV::PSI_A_NORMAL)     flags << QStringLiteral("N");
+    if (attr & RFSV::PSI_A_TEMP)       flags << QStringLiteral("TMP");
+    if (attr & RFSV::PSI_A_COMPRESSED) flags << QStringLiteral("CMP");
+    if (attr & RFSV::PSI_A_READ)       flags << QStringLiteral("READ");
+    if (attr & RFSV::PSI_A_EXEC)       flags << QStringLiteral("EXEC");
+    if (attr & RFSV::PSI_A_STREAM)     flags << QStringLiteral("STRM");
+    if (attr & RFSV::PSI_A_TEXT)       flags << QStringLiteral("TXT");
+    return flags.join(QLatin1Char(' '));
+}
+
+QString formatModified(PlpDirent &entry)
+{
+    const time_t t = entry.getPsiTime().getTime();
+    if (t <= 0) return QString();
+    return QDateTime::fromSecsSinceEpoch(static_cast<qint64>(t)).toString(Qt::ISODate);
+}
+
+}
 
 FileManagerWidget::FileManagerWidget(ConnectionManager *cm, QWidget *parent)
     : QWidget(parent)
@@ -180,14 +211,14 @@ void FileManagerWidget::populateDirectory(QTreeWidgetItem *parent, const QString
     if (fs->dir(pattern.toStdString().c_str(), entries) != RFSV::E_PSI_GEN_NONE)
         return;
 
-    for (const auto &entry : entries) {
+    for (auto entry : entries) {
         auto *item = new QTreeWidgetItem(parent);
         const QString name = QString::fromStdString(entry.getName());
-        const bool isDir = (entry.getAttr() & RFSV::PSI_A_DIR) != 0;
+        const bool isDir = entry.isDirectory();
         item->setText(0, name);
         item->setText(1, isDir ? QStringLiteral("<DIR>") : QString::number(entry.getSize()));
-        // Date/time from PsiTime
-        item->setText(2, QString());
+        item->setText(2, formatModified(entry));
+        item->setText(3, formatAttributes(entry.getAttr()));
         if (isDir) {
             item->setData(0, Qt::UserRole + 1, path + name + QLatin1Char('\\'));
             item->addChild(new QTreeWidgetItem({ tr("Loading…") }));
