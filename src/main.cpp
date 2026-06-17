@@ -1,6 +1,8 @@
 #include <QApplication>
+#include <QByteArray>
 #include <QSocketNotifier>
 #include <QStyleFactory>
+#include <QProcessEnvironment>
 #include <cstdio>
 #include "ui/MainWindow.h"
 #include "core/LogBridge.h"
@@ -39,6 +41,14 @@ static void installUnixSignalHandlers()
 
 int main(int argc, char *argv[])
 {
+#ifdef Q_OS_UNIX
+    // Some environments expose Wayland variables even when the Qt Wayland
+    // platform plugin is unavailable. Prefer xcb unless explicitly set.
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
+        qputenv("QT_QPA_PLATFORM", QByteArray("xcb"));
+    }
+#endif
+
     QApplication app(argc, argv);
 
     LogBridge::instance()->install();

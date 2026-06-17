@@ -337,14 +337,23 @@ void OrganizerWidget::onSyncOrganizer()
 
     for (int i = 0; i < filesToSync.size(); ++i) {
         const auto &[remote, local] = filesToSync[i];
-        fs->copyFromPsion(remote.toStdString().c_str(),
-                          local.toStdString().c_str(), nullptr, nullptr);
+        const QByteArray remotePath = remote.toLocal8Bit();
+        const QByteArray localPath = local.toLocal8Bit();
+        const auto copyErr = fs->copyFromPsion(remotePath.constData(),
+                                               localPath.constData(),
+                                               nullptr,
+                                               nullptr);
+        if (static_cast<int>(copyErr) != 0) {
+            m_statusLabel->setText(tr("Failed to download %1 (error %2)")
+                                       .arg(remote)
+                                       .arg(static_cast<int>(copyErr)));
+            continue;
+        }
         m_progress->setValue(20 + i * 20);
 
-        QList<OrganizerEntry*> entries;
         if (isSibo) {
             SiboParser parser;
-            entries = parser.parse(local);
+            const QList<OrganizerEntry*> entries = parser.parse(local);
             if (remote.endsWith(QLatin1String("AGENDA.DBF"))) {
                 switch (parser.detectedAgendaVariant()) {
                 case SiboParser::AgendaVariant::Series3t:
@@ -357,21 +366,33 @@ void OrganizerWidget::onSyncOrganizer()
                     break;
                 }
             }
+
+            for (auto *parsed : entries) {
+                OrganizerEntry *e = cloneOrganizerEntry(parsed);
+                if (!e) continue;
+
+                switch (e->type()) {
+                case OrganizerEntry::Type::Contact:     allContacts.append(e);      break;
+                case OrganizerEntry::Type::Appointment:
+                case OrganizerEntry::Type::Anniversary: allAppointments.append(e);  break;
+                case OrganizerEntry::Type::Todo:        allTodos.append(e);         break;
+                default: break;
+                }
+            }
         } else {
             EpocParser parser;
-            entries = parser.parse(local);
-        }
+            const QList<OrganizerEntry*> entries = parser.parse(local);
+            for (auto *parsed : entries) {
+                OrganizerEntry *e = cloneOrganizerEntry(parsed);
+                if (!e) continue;
 
-        for (auto *parsed : entries) {
-            OrganizerEntry *e = cloneOrganizerEntry(parsed);
-            if (!e) continue;
-
-            switch (e->type()) {
-            case OrganizerEntry::Type::Contact:     allContacts.append(e);      break;
-            case OrganizerEntry::Type::Appointment:
-            case OrganizerEntry::Type::Anniversary: allAppointments.append(e);  break;
-            case OrganizerEntry::Type::Todo:        allTodos.append(e);         break;
-            default: break;
+                switch (e->type()) {
+                case OrganizerEntry::Type::Contact:     allContacts.append(e);      break;
+                case OrganizerEntry::Type::Appointment:
+                case OrganizerEntry::Type::Anniversary: allAppointments.append(e);  break;
+                case OrganizerEntry::Type::Todo:        allTodos.append(e);         break;
+                default: break;
+                }
             }
         }
     }
@@ -632,8 +653,9 @@ bool OrganizerWidget::pushLocalAgendaToDevice()
         return false;
     }
 
+    const QByteArray localAgendaPath = localAgenda.toLocal8Bit();
     auto err = conn->rfsvHandle()->copyToPsion(
-        localAgenda.toStdString().c_str(),
+        localAgendaPath.constData(),
         "M:\\DAT\\AGENDA.DBF",
         nullptr,
         nullptr);
