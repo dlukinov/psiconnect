@@ -27,6 +27,12 @@ class SiboParser : public QObject
     Q_OBJECT
 
 public:
+    enum class AgendaVariant {
+        Unknown,
+        Series3t,
+        Series3aLike
+    };
+
     explicit SiboParser(QObject *parent = nullptr);
 
     /**
@@ -35,8 +41,13 @@ public:
      * @return List of parsed entries (caller does not own pointers).
      */
     QList<OrganizerEntry*> parse(const QString &filePath);
+    bool writeAgenda(const QString &filePath,
+                     const QList<OrganizerEntry*> &appointments,
+                     const QList<OrganizerEntry*> &todos,
+                     AgendaVariant variant);
 
     QString errorString() const;
+    AgendaVariant detectedAgendaVariant() const;
 
 signals:
     void progressChanged(int current, int total);
@@ -44,6 +55,7 @@ signals:
 private:
     std::vector<std::unique_ptr<OrganizerEntry>> m_entries;
     QString m_errorString;
+    AgendaVariant m_detectedAgendaVariant{AgendaVariant::Unknown};
 
     bool parseContacts(const QString &filePath);
     bool parseAgenda(const QString &filePath);

@@ -43,8 +43,16 @@ private slots:
     void onDeleteSelected();
 
 private:
+    enum class SiboAgendaKind {
+        Unknown,
+        Series3t,
+        Series3aLike
+    };
+
     void setupUi();
     void refreshCalendarDayView();
+    bool pushLocalAgendaToDevice();
+    SiboAgendaKind expectedSiboAgendaKind() const;
 
     ConnectionManager *m_connectionManager;
     OrganizerModel    *m_contactsModel;
@@ -68,4 +76,6 @@ private:
     QProgressBar *m_progress;
 
     QList<OrganizerEntry*> m_calendarEntries;
+    bool m_calendarDirty{false};
+    SiboAgendaKind m_lastSiboAgendaKind{SiboAgendaKind::Unknown};
 };

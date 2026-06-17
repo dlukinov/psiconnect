@@ -151,6 +151,22 @@ void OrganizerWidget::setupUi()
     connect(m_deleteBtn,    &QPushButton::clicked, this, &OrganizerWidget::onDeleteSelected);
     connect(m_calendarWidget, &QCalendarWidget::selectionChanged,
             this, &OrganizerWidget::onCalendarDateChanged);
+
+        auto markDirty = [this]() {
+        m_calendarDirty = true;
+        };
+        connect(m_appointmentsModel, &QAbstractItemModel::dataChanged, this,
+            [markDirty](const QModelIndex &, const QModelIndex &, const QVector<int> &) { markDirty(); });
+        connect(m_todosModel, &QAbstractItemModel::dataChanged, this,
+            [markDirty](const QModelIndex &, const QModelIndex &, const QVector<int> &) { markDirty(); });
+        connect(m_appointmentsModel, &QAbstractItemModel::rowsInserted, this,
+            [markDirty](const QModelIndex &, int, int) { markDirty(); });
+        connect(m_todosModel, &QAbstractItemModel::rowsInserted, this,
+            [markDirty](const QModelIndex &, int, int) { markDirty(); });
+        connect(m_appointmentsModel, &QAbstractItemModel::rowsRemoved, this,
+            [markDirty](const QModelIndex &, int, int) { markDirty(); });
+        connect(m_todosModel, &QAbstractItemModel::rowsRemoved, this,
+            [markDirty](const QModelIndex &, int, int) { markDirty(); });
 }
 
 void OrganizerWidget::onDeviceConnected()
@@ -167,6 +183,8 @@ void OrganizerWidget::onDeviceDisconnected()
     m_todosModel->clear();
     m_calendarDayModel->clear();
     m_calendarEntries.clear();
+    m_calendarDirty = false;
+    m_lastSiboAgendaKind = SiboAgendaKind::Unknown;
     m_statusLabel->setText(tr("Not connected."));
 }
 
@@ -185,6 +203,14 @@ void OrganizerWidget::onSyncOrganizer()
 
     m_progress->setVisible(true);
     m_progress->setValue(10);
+    if (isSibo && m_calendarDirty) {
+        m_statusLabel->setText(tr("Uploading local agenda edits to device…"));
+        if (!pushLocalAgendaToDevice()) {
+            m_progress->setVisible(false);
+            return;
+        }
+    }
+
     m_statusLabel->setText(tr("Downloading organizer files…"));
 
     // Download the organizer DB files
@@ -215,6 +241,18 @@ void OrganizerWidget::onSyncOrganizer()
         if (isSibo) {
             SiboParser parser;
             entries = parser.parse(local);
+            if (remote.endsWith(QLatin1String("AGENDA.DBF"))) {
+                switch (parser.detectedAgendaVariant()) {
+                case SiboParser::AgendaVariant::Series3t:
+                    m_lastSiboAgendaKind = SiboAgendaKind::Series3t;
+                    break;
+                case SiboParser::AgendaVariant::Series3aLike:
+                    m_lastSiboAgendaKind = SiboAgendaKind::Series3aLike;
+                    break;
+                default:
+                    break;
+                }
+            }
         } else {
             EpocParser parser;
             entries = parser.parse(local);
@@ -241,6 +279,7 @@ void OrganizerWidget::onSyncOrganizer()
     for (auto *todo : allTodos)
         m_calendarEntries.append(todo);
     refreshCalendarDayView();
+    m_calendarDirty = false;
 
     m_progress->setValue(100);
     m_progress->setVisible(false);
@@ -304,6 +343,7 @@ void OrganizerWidget::onNewEvent()
     m_appointmentsModel->addEntry(entry);
     m_calendarEntries.append(entry);
     refreshCalendarDayView();
+    m_calendarDirty = true;
     m_statusLabel->setText(tr("Added a new event. Double-click cells to edit."));
 }
 
@@ -361,6 +401,7 @@ void OrganizerWidget::onDeleteSelected()
         }
     }
     refreshCalendarDayView();
+    m_calendarDirty = true;
     m_statusLabel->setText(tr("Deleted selected entry."));
 }
 
@@ -375,4 +416,76 @@ void OrganizerWidget::refreshCalendarDayView()
             dayEntries.append(entry);
     }
     m_calendarDayModel->setEntries(dayEntries);
+}
+
+bool OrganizerWidget::pushLocalAgendaToDevice()
+{
+    auto *profile = m_connectionManager->activeProfile();
+    auto *conn = m_connectionManager->connection();
+    if (!profile || !conn || !conn->rfsvHandle()) return false;
+
+    const QString tmpDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation)
+                           + QLatin1String("/psiconnect-sync");
+    QDir().mkpath(tmpDir);
+    const QString localAgenda = tmpDir + QLatin1String("/AGENDA.DBF");
+
+    SiboParser parser;
+    SiboParser::AgendaVariant variant = SiboParser::AgendaVariant::Unknown;
+    switch (expectedSiboAgendaKind()) {
+    case SiboAgendaKind::Series3t:
+        variant = SiboParser::AgendaVariant::Series3t;
+        break;
+    case SiboAgendaKind::Series3aLike:
+        variant = SiboParser::AgendaVariant::Series3aLike;
+        break;
+    default:
+        variant = SiboParser::AgendaVariant::Series3aLike;
+        break;
+    }
+
+    if (!parser.writeAgenda(localAgenda,
+                            m_appointmentsModel->entries(),
+                            m_todosModel->entries(),
+                            variant)) {
+        QMessageBox::warning(this, tr("Agenda Upload Failed"), parser.errorString());
+        return false;
+    }
+
+    auto err = conn->rfsvHandle()->copyToPsion(
+        localAgenda.toStdString().c_str(),
+        "M:\\DAT\\AGENDA.DBF",
+        nullptr,
+        nullptr);
+    if (static_cast<int>(err) != 0) {
+        QMessageBox::warning(this,
+                             tr("Agenda Upload Failed"),
+                             tr("Failed to upload AGENDA.DBF to device (error %1)").arg(static_cast<int>(err)));
+        return false;
+    }
+
+    m_calendarDirty = false;
+    return true;
+}
+
+OrganizerWidget::SiboAgendaKind OrganizerWidget::expectedSiboAgendaKind() const
+{
+    if (m_lastSiboAgendaKind != SiboAgendaKind::Unknown) {
+        return m_lastSiboAgendaKind;
+    }
+
+    const auto *profile = m_connectionManager ? m_connectionManager->activeProfile() : nullptr;
+    if (!profile) return SiboAgendaKind::Series3aLike;
+
+    switch (profile->model()) {
+    case PsionModel::Series3:
+        return SiboAgendaKind::Series3t;
+    case PsionModel::Series3a:
+    case PsionModel::Series3c:
+    case PsionModel::Series3mx:
+    case PsionModel::Siena:
+    case PsionModel::Workabout:
+        return SiboAgendaKind::Series3aLike;
+    default:
+        return SiboAgendaKind::Series3aLike;
+    }
 }
