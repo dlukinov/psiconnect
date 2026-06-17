@@ -13,6 +13,7 @@
 
 #include <QDir>
 #include <QCalendarWidget>
+#include <QComboBox>
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -76,51 +77,108 @@ void OrganizerWidget::setupUi()
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(12, 12, 12, 12);
 
-    auto *toolbar = new QHBoxLayout;
+    auto *globalToolbar = new QHBoxLayout;
     m_syncBtn      = new QPushButton(tr("Sync from PDA"), this);
     m_exportIcsBtn = new QPushButton(tr("Export .ics"), this);
     m_exportVcfBtn = new QPushButton(tr("Export .vcf"), this);
     m_importBtn    = new QPushButton(tr("Import .ics"), this);
-    m_newEventBtn  = new QPushButton(tr("New event"), this);
-    m_deleteBtn    = new QPushButton(tr("Delete selected"), this);
 
-    toolbar->addWidget(m_syncBtn);
-    toolbar->addWidget(m_exportIcsBtn);
-    toolbar->addWidget(m_exportVcfBtn);
-    toolbar->addWidget(m_importBtn);
-    toolbar->addWidget(m_newEventBtn);
-    toolbar->addWidget(m_deleteBtn);
-    toolbar->addStretch();
+    globalToolbar->addWidget(m_syncBtn);
+    globalToolbar->addWidget(m_exportIcsBtn);
+    globalToolbar->addWidget(m_exportVcfBtn);
+    globalToolbar->addWidget(m_importBtn);
+    globalToolbar->addStretch();
 
     m_tabs = new QTabWidget(this);
 
-    m_contactsView = new QTableView;
+    auto *contactsPage = new QWidget(this);
+    auto *contactsLayout = new QVBoxLayout(contactsPage);
+    contactsLayout->setContentsMargins(0, 0, 0, 0);
+    auto *contactsToolbar = new QHBoxLayout;
+    auto *contactsAddBtn = new QPushButton(tr("Add"), contactsPage);
+    auto *contactsDeleteBtn = new QPushButton(tr("Delete"), contactsPage);
+    auto *contactsDuplicateBtn = new QPushButton(tr("Duplicate"), contactsPage);
+    contactsToolbar->addWidget(contactsAddBtn);
+    contactsToolbar->addWidget(contactsDeleteBtn);
+    contactsToolbar->addWidget(contactsDuplicateBtn);
+    contactsToolbar->addStretch();
+
+    m_contactsView = new QTableView(contactsPage);
     m_contactsView->setModel(m_contactsModel);
     m_contactsView->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     m_contactsView->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_tabs->addTab(m_contactsView, tr("Contacts"));
+    m_contactsView->setEditTriggers(QAbstractItemView::DoubleClicked
+                                    | QAbstractItemView::EditKeyPressed
+                                    | QAbstractItemView::SelectedClicked);
+    contactsLayout->addLayout(contactsToolbar);
+    contactsLayout->addWidget(m_contactsView, 1);
+    m_tabs->addTab(contactsPage, tr("Contacts"));
 
-    m_appointmentsView = new QTableView;
+    auto *appointmentsPage = new QWidget(this);
+    auto *appointmentsLayout = new QVBoxLayout(appointmentsPage);
+    appointmentsLayout->setContentsMargins(0, 0, 0, 0);
+    auto *appointmentsToolbar = new QHBoxLayout;
+    auto *appointmentsAddBtn = new QPushButton(tr("Add"), appointmentsPage);
+    auto *appointmentsDeleteBtn = new QPushButton(tr("Delete"), appointmentsPage);
+    auto *appointmentsDuplicateBtn = new QPushButton(tr("Duplicate"), appointmentsPage);
+    appointmentsToolbar->addWidget(appointmentsAddBtn);
+    appointmentsToolbar->addWidget(appointmentsDeleteBtn);
+    appointmentsToolbar->addWidget(appointmentsDuplicateBtn);
+    appointmentsToolbar->addStretch();
+
+    m_appointmentsView = new QTableView(appointmentsPage);
     m_appointmentsView->setModel(m_appointmentsModel);
     m_appointmentsView->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     m_appointmentsView->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_appointmentsView->setEditTriggers(QAbstractItemView::DoubleClicked
                                         | QAbstractItemView::EditKeyPressed
                                         | QAbstractItemView::SelectedClicked);
-    m_tabs->addTab(m_appointmentsView, tr("Appointments"));
+    appointmentsLayout->addLayout(appointmentsToolbar);
+    appointmentsLayout->addWidget(m_appointmentsView, 1);
+    m_tabs->addTab(appointmentsPage, tr("Appointments"));
 
-    m_todosView = new QTableView;
+    auto *todosPage = new QWidget(this);
+    auto *todosLayout = new QVBoxLayout(todosPage);
+    todosLayout->setContentsMargins(0, 0, 0, 0);
+    auto *todosToolbar = new QHBoxLayout;
+    auto *todosAddBtn = new QPushButton(tr("Add"), todosPage);
+    auto *todosDeleteBtn = new QPushButton(tr("Delete"), todosPage);
+    auto *todosDuplicateBtn = new QPushButton(tr("Duplicate"), todosPage);
+    todosToolbar->addWidget(todosAddBtn);
+    todosToolbar->addWidget(todosDeleteBtn);
+    todosToolbar->addWidget(todosDuplicateBtn);
+    todosToolbar->addStretch();
+
+    m_todosView = new QTableView(todosPage);
     m_todosView->setModel(m_todosModel);
     m_todosView->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     m_todosView->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_todosView->setEditTriggers(QAbstractItemView::DoubleClicked
                                  | QAbstractItemView::EditKeyPressed
                                  | QAbstractItemView::SelectedClicked);
-    m_tabs->addTab(m_todosView, tr("To-Do"));
+    todosLayout->addLayout(todosToolbar);
+    todosLayout->addWidget(m_todosView, 1);
+    m_tabs->addTab(todosPage, tr("To-Do"));
 
     auto *calendarPage = new QWidget(this);
     auto *calendarLayout = new QVBoxLayout(calendarPage);
     calendarLayout->setContentsMargins(0, 0, 0, 0);
+
+    auto *calendarToolbar = new QHBoxLayout;
+    auto *calendarAddBtn = new QPushButton(tr("Add"), calendarPage);
+    auto *calendarDeleteBtn = new QPushButton(tr("Delete"), calendarPage);
+    auto *calendarDuplicateBtn = new QPushButton(tr("Duplicate"), calendarPage);
+    m_calendarAddTypeCombo = new QComboBox(calendarPage);
+    m_calendarAddTypeCombo->addItem(tr("Appointment"), static_cast<int>(OrganizerEntry::Type::Appointment));
+    m_calendarAddTypeCombo->addItem(tr("Todo"), static_cast<int>(OrganizerEntry::Type::Todo));
+    m_calendarAddTypeCombo->addItem(tr("Anniversary"), static_cast<int>(OrganizerEntry::Type::Anniversary));
+    calendarToolbar->addWidget(new QLabel(tr("New entry type:"), calendarPage));
+    calendarToolbar->addWidget(m_calendarAddTypeCombo);
+    calendarToolbar->addWidget(calendarAddBtn);
+    calendarToolbar->addWidget(calendarDeleteBtn);
+    calendarToolbar->addWidget(calendarDuplicateBtn);
+    calendarToolbar->addStretch();
+
     m_calendarWidget = new QCalendarWidget(calendarPage);
     m_calendarDayView = new QTableView(calendarPage);
     m_calendarDayView->setModel(m_calendarDayModel);
@@ -129,6 +187,7 @@ void OrganizerWidget::setupUi()
     m_calendarDayView->setEditTriggers(QAbstractItemView::DoubleClicked
                                        | QAbstractItemView::EditKeyPressed
                                        | QAbstractItemView::SelectedClicked);
+    calendarLayout->addLayout(calendarToolbar);
     calendarLayout->addWidget(m_calendarWidget);
     calendarLayout->addWidget(m_calendarDayView, 1);
     m_tabs->addTab(calendarPage, tr("Calendar"));
@@ -138,7 +197,7 @@ void OrganizerWidget::setupUi()
     m_progress->setVisible(false);
     m_progress->setRange(0, 100);
 
-    root->addLayout(toolbar);
+    root->addLayout(globalToolbar);
     root->addWidget(m_tabs, 1);
     root->addWidget(m_statusLabel);
     root->addWidget(m_progress);
@@ -147,25 +206,70 @@ void OrganizerWidget::setupUi()
     connect(m_exportIcsBtn, &QPushButton::clicked, this, &OrganizerWidget::onExportIcs);
     connect(m_exportVcfBtn, &QPushButton::clicked, this, &OrganizerWidget::onExportVcf);
     connect(m_importBtn,    &QPushButton::clicked, this, &OrganizerWidget::onImportIcs);
-    connect(m_newEventBtn,  &QPushButton::clicked, this, &OrganizerWidget::onNewEvent);
-    connect(m_deleteBtn,    &QPushButton::clicked, this, &OrganizerWidget::onDeleteSelected);
+
+    connect(contactsAddBtn, &QPushButton::clicked, this, [this]() {
+        addEntryToModel(m_contactsModel, OrganizerEntry::Type::Contact, false);
+    });
+    connect(contactsDeleteBtn, &QPushButton::clicked, this, [this]() {
+        deleteFromModelSelection(m_contactsView, m_contactsModel);
+    });
+    connect(contactsDuplicateBtn, &QPushButton::clicked, this, [this]() {
+        duplicateFromModelSelection(m_contactsView, m_contactsModel);
+    });
+
+    connect(appointmentsAddBtn, &QPushButton::clicked, this, [this]() {
+        addEntryToModel(m_appointmentsModel, OrganizerEntry::Type::Appointment, true);
+    });
+    connect(appointmentsDeleteBtn, &QPushButton::clicked, this, [this]() {
+        deleteFromModelSelection(m_appointmentsView, m_appointmentsModel);
+    });
+    connect(appointmentsDuplicateBtn, &QPushButton::clicked, this, [this]() {
+        duplicateFromModelSelection(m_appointmentsView, m_appointmentsModel);
+    });
+
+    connect(todosAddBtn, &QPushButton::clicked, this, [this]() {
+        addEntryToModel(m_todosModel, OrganizerEntry::Type::Todo, false);
+    });
+    connect(todosDeleteBtn, &QPushButton::clicked, this, [this]() {
+        deleteFromModelSelection(m_todosView, m_todosModel);
+    });
+    connect(todosDuplicateBtn, &QPushButton::clicked, this, [this]() {
+        duplicateFromModelSelection(m_todosView, m_todosModel);
+    });
+
+    connect(calendarAddBtn, &QPushButton::clicked, this, [this]() {
+        const OrganizerEntry::Type type = static_cast<OrganizerEntry::Type>(
+            m_calendarAddTypeCombo->currentData().toInt());
+        if (type == OrganizerEntry::Type::Todo) {
+            addEntryToModel(m_todosModel, OrganizerEntry::Type::Todo, false);
+        } else {
+            addEntryToModel(m_appointmentsModel, type, true);
+        }
+    });
+    connect(calendarDeleteBtn, &QPushButton::clicked, this, [this]() {
+        deleteFromCalendarSelection();
+    });
+    connect(calendarDuplicateBtn, &QPushButton::clicked, this, [this]() {
+        duplicateFromCalendarSelection();
+    });
+
     connect(m_calendarWidget, &QCalendarWidget::selectionChanged,
             this, &OrganizerWidget::onCalendarDateChanged);
 
-        auto markDirty = [this]() {
+    auto markDirty = [this]() {
         m_calendarDirty = true;
-        };
-        connect(m_appointmentsModel, &QAbstractItemModel::dataChanged, this,
+    };
+    connect(m_appointmentsModel, &QAbstractItemModel::dataChanged, this,
             [markDirty](const QModelIndex &, const QModelIndex &, const QVector<int> &) { markDirty(); });
-        connect(m_todosModel, &QAbstractItemModel::dataChanged, this,
+    connect(m_todosModel, &QAbstractItemModel::dataChanged, this,
             [markDirty](const QModelIndex &, const QModelIndex &, const QVector<int> &) { markDirty(); });
-        connect(m_appointmentsModel, &QAbstractItemModel::rowsInserted, this,
+    connect(m_appointmentsModel, &QAbstractItemModel::rowsInserted, this,
             [markDirty](const QModelIndex &, int, int) { markDirty(); });
-        connect(m_todosModel, &QAbstractItemModel::rowsInserted, this,
+    connect(m_todosModel, &QAbstractItemModel::rowsInserted, this,
             [markDirty](const QModelIndex &, int, int) { markDirty(); });
-        connect(m_appointmentsModel, &QAbstractItemModel::rowsRemoved, this,
+    connect(m_appointmentsModel, &QAbstractItemModel::rowsRemoved, this,
             [markDirty](const QModelIndex &, int, int) { markDirty(); });
-        connect(m_todosModel, &QAbstractItemModel::rowsRemoved, this,
+    connect(m_todosModel, &QAbstractItemModel::rowsRemoved, this,
             [markDirty](const QModelIndex &, int, int) { markDirty(); });
 }
 
@@ -329,43 +433,81 @@ void OrganizerWidget::onCalendarDateChanged()
     refreshCalendarDayView();
 }
 
-void OrganizerWidget::onNewEvent()
+OrganizerEntry *OrganizerWidget::createDefaultEntry(OrganizerEntry::Type type, const QDate &day) const
 {
-    auto *entry = new AppointmentEntry();
-    const QDate day = m_calendarWidget->selectedDate().isValid()
-                          ? m_calendarWidget->selectedDate()
-                          : QDate::currentDate();
-    const QDateTime start(day, QTime(9, 0));
-    entry->setStartDateTime(start);
-    entry->setEndDateTime(start.addSecs(60 * 60));
-    entry->setSummary(tr("New event"));
-
-    m_appointmentsModel->addEntry(entry);
-    m_calendarEntries.append(entry);
-    refreshCalendarDayView();
-    m_calendarDirty = true;
-    m_statusLabel->setText(tr("Added a new event. Double-click cells to edit."));
+    const QDate selectedDay = day.isValid() ? day : QDate::currentDate();
+    switch (type) {
+    case OrganizerEntry::Type::Contact: {
+        auto *entry = new ContactEntry();
+        entry->setSummary(tr("New contact"));
+        return entry;
+    }
+    case OrganizerEntry::Type::Todo: {
+        auto *entry = new TodoEntry();
+        entry->setSummary(tr("New todo"));
+        entry->setPriority(5);
+        return entry;
+    }
+    case OrganizerEntry::Type::Anniversary: {
+        auto *entry = new AnniversaryEntry();
+        entry->setSummary(tr("New anniversary"));
+        entry->setStartDateTime(QDateTime(selectedDay, QTime(0, 0)));
+        entry->setEndDateTime(QDateTime(selectedDay.addDays(1), QTime(0, 0)));
+        entry->setBaseYear(selectedDay.year());
+        return entry;
+    }
+    case OrganizerEntry::Type::Appointment:
+    default: {
+        auto *entry = new AppointmentEntry();
+        const QDateTime start(selectedDay, QTime(9, 0));
+        entry->setStartDateTime(start);
+        entry->setEndDateTime(start.addSecs(60 * 60));
+        entry->setSummary(tr("New appointment"));
+        return entry;
+    }
+    }
 }
 
-void OrganizerWidget::onDeleteSelected()
+void OrganizerWidget::addEntryToModel(OrganizerModel *model, OrganizerEntry::Type type, bool useCalendarDate)
 {
-    QTableView *view = nullptr;
-    OrganizerModel *model = nullptr;
+    if (!model) return;
+    const QDate day = (useCalendarDate && m_calendarWidget)
+                          ? m_calendarWidget->selectedDate()
+                          : QDate();
+    OrganizerEntry *entry = createDefaultEntry(type, day);
+    if (!entry) return;
 
-    if (m_tabs->currentWidget() == m_contactsView) {
-        view = m_contactsView;
-        model = m_contactsModel;
-    } else if (m_tabs->currentWidget() == m_appointmentsView) {
-        view = m_appointmentsView;
-        model = m_appointmentsModel;
-    } else if (m_tabs->currentWidget() == m_todosView) {
-        view = m_todosView;
-        model = m_todosModel;
-    } else {
-        view = m_calendarDayView;
-        model = m_calendarDayModel;
+    model->addEntry(entry);
+
+    if (model == m_appointmentsModel || model == m_todosModel) {
+        m_calendarEntries.append(entry);
+        refreshCalendarDayView();
     }
 
+    m_statusLabel->setText(tr("Entry added. Double-click cells to edit."));
+}
+
+void OrganizerWidget::duplicateFromModelSelection(QTableView *view, OrganizerModel *model)
+{
+    if (!view || !model) return;
+    const QModelIndex idx = view->currentIndex();
+    if (!idx.isValid()) return;
+
+    OrganizerEntry *selected = model->entryAt(idx.row());
+    OrganizerEntry *dup = cloneOrganizerEntry(selected);
+    if (!dup) return;
+
+    model->addEntry(dup);
+    if (model == m_appointmentsModel || model == m_todosModel) {
+        m_calendarEntries.append(dup);
+        refreshCalendarDayView();
+    }
+
+    m_statusLabel->setText(tr("Entry duplicated."));
+}
+
+void OrganizerWidget::deleteFromModelSelection(QTableView *view, OrganizerModel *model)
+{
     if (!view || !model) return;
     const QModelIndex idx = view->currentIndex();
     if (!idx.isValid()) return;
@@ -373,36 +515,75 @@ void OrganizerWidget::onDeleteSelected()
     OrganizerEntry *selected = model->entryAt(idx.row());
     if (!selected) return;
 
-    if (model == m_calendarDayModel) {
-        int srcRow = -1;
-        for (int i = 0; i < m_appointmentsModel->entryCount(); ++i) {
-            if (m_appointmentsModel->entryAt(i) == selected) {
-                srcRow = i;
-                m_appointmentsModel->removeEntryAt(i);
-                break;
-            }
-        }
-        if (srcRow < 0) {
-            for (int i = 0; i < m_todosModel->entryCount(); ++i) {
-                if (m_todosModel->entryAt(i) == selected) {
-                    m_todosModel->removeEntryAt(i);
-                    break;
-                }
-            }
-        }
+    if (!model->removeEntryAt(idx.row())) return;
+
+    removeFromSourceModels(selected);
+    refreshCalendarDayView();
+    m_statusLabel->setText(tr("Selected entry deleted."));
+}
+
+void OrganizerWidget::duplicateFromCalendarSelection()
+{
+    const QModelIndex idx = m_calendarDayView->currentIndex();
+    if (!idx.isValid()) return;
+
+    OrganizerEntry *selected = m_calendarDayModel->entryAt(idx.row());
+    OrganizerEntry *dup = cloneOrganizerEntry(selected);
+    if (!dup) return;
+
+    if (dup->type() == OrganizerEntry::Type::Todo) {
+        m_todosModel->addEntry(dup);
     } else {
-        model->removeEntryAt(idx.row());
+        m_appointmentsModel->addEntry(dup);
+    }
+    m_calendarEntries.append(dup);
+    refreshCalendarDayView();
+    m_statusLabel->setText(tr("Calendar entry duplicated."));
+}
+
+void OrganizerWidget::deleteFromCalendarSelection()
+{
+    const QModelIndex idx = m_calendarDayView->currentIndex();
+    if (!idx.isValid()) return;
+
+    OrganizerEntry *selected = m_calendarDayModel->entryAt(idx.row());
+    if (!selected) return;
+
+    removeFromSourceModels(selected);
+    refreshCalendarDayView();
+    m_statusLabel->setText(tr("Calendar entry deleted."));
+}
+
+bool OrganizerWidget::removeFromSourceModels(OrganizerEntry *entry)
+{
+    if (!entry) return false;
+
+    for (int i = 0; i < m_appointmentsModel->entryCount(); ++i) {
+        if (m_appointmentsModel->entryAt(i) == entry) {
+            m_appointmentsModel->removeEntryAt(i);
+            break;
+        }
+    }
+    for (int i = 0; i < m_todosModel->entryCount(); ++i) {
+        if (m_todosModel->entryAt(i) == entry) {
+            m_todosModel->removeEntryAt(i);
+            break;
+        }
+    }
+    for (int i = 0; i < m_contactsModel->entryCount(); ++i) {
+        if (m_contactsModel->entryAt(i) == entry) {
+            m_contactsModel->removeEntryAt(i);
+            break;
+        }
     }
 
     for (int i = 0; i < m_calendarEntries.size(); ++i) {
-        if (m_calendarEntries.at(i) == selected) {
+        if (m_calendarEntries.at(i) == entry) {
             m_calendarEntries.removeAt(i);
             break;
         }
     }
-    refreshCalendarDayView();
-    m_calendarDirty = true;
-    m_statusLabel->setText(tr("Deleted selected entry."));
+    return true;
 }
 
 void OrganizerWidget::refreshCalendarDayView()

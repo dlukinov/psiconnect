@@ -2,9 +2,10 @@
 
 #include <QWidget>
 #include <QList>
+#include "organizer/OrganizerEntry.h"
 
 class ConnectionManager;
-class OrganizerEntry;
+class QDate;
 
 QT_BEGIN_NAMESPACE
 class QTabWidget;
@@ -39,8 +40,6 @@ private slots:
     void onExportVcf();
     void onImportIcs();
     void onCalendarDateChanged();
-    void onNewEvent();
-    void onDeleteSelected();
 
 private:
     enum class SiboAgendaKind {
@@ -51,6 +50,13 @@ private:
 
     void setupUi();
     void refreshCalendarDayView();
+    OrganizerEntry *createDefaultEntry(OrganizerEntry::Type type, const QDate &day) const;
+    void addEntryToModel(OrganizerModel *model, OrganizerEntry::Type type, bool useCalendarDate);
+    void duplicateFromModelSelection(QTableView *view, OrganizerModel *model);
+    void duplicateFromCalendarSelection();
+    void deleteFromModelSelection(QTableView *view, OrganizerModel *model);
+    void deleteFromCalendarSelection();
+    bool removeFromSourceModels(OrganizerEntry *entry);
     bool pushLocalAgendaToDevice();
     SiboAgendaKind expectedSiboAgendaKind() const;
 
@@ -70,8 +76,7 @@ private:
     QPushButton  *m_exportIcsBtn;
     QPushButton  *m_exportVcfBtn;
     QPushButton  *m_importBtn;
-    QPushButton  *m_newEventBtn;
-    QPushButton  *m_deleteBtn;
+    QComboBox    *m_calendarAddTypeCombo;
     QLabel       *m_statusLabel;
     QProgressBar *m_progress;
 
