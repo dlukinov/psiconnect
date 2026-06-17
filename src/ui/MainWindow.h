@@ -13,6 +13,7 @@ class FileManagerWidget;
 class OrganizerWidget;
 class AppManagerWidget;
 class AppStoreWidget;
+class LogsWidget;
 class ProfileDialog;
 
 QT_BEGIN_NAMESPACE
@@ -76,6 +77,7 @@ private:
     OrganizerWidget  *m_organizerWidget;
     AppManagerWidget *m_appManagerWidget;
     AppStoreWidget   *m_appStoreWidget;
+    LogsWidget       *m_logsWidget;
 
     QLabel  *m_statusLabel;
 

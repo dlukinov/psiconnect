@@ -44,7 +44,7 @@ void DeviceInfoWidget::setupUi()
     m_ramBar = new QProgressBar(memGroup);
     m_ramBar->setRange(0, 100);
     m_ramBar->setTextVisible(true);
-    m_ramBar->setFixedHeight(14);
+    m_ramBar->setFixedHeight(22);
     m_ramBar->setStyleSheet(
         QStringLiteral("QProgressBar { border: 1px solid #888; border-radius: 3px; }"
                        "QProgressBar::chunk { background: #3d6faf; border-radius: 2px; }"));

@@ -10,6 +10,7 @@ set(SOURCES
     core/DeviceDetector.cpp
     core/AppLibrary.cpp
     core/BackupManager.cpp
+    core/LogBridge.cpp
 
     # Organizer
     organizer/OrganizerEntry.cpp
@@ -25,10 +26,12 @@ set(SOURCES
     ui/DeviceInfoWidget.cpp
     ui/FileManagerWidget.cpp
     ui/FileTransferDialog.cpp
+    ui/GetTransferDialog.cpp
     ui/MultiSelectFileDialog.cpp
     ui/BackupConfigDialog.cpp
     ui/BackupSelectionDialog.cpp
     ui/BackupTransferDialog.cpp
+    ui/LogsWidget.cpp
     ui/OrganizerWidget.cpp
     ui/AppManagerWidget.cpp
     ui/AppStoreWidget.cpp
@@ -45,6 +48,7 @@ set(HEADERS
     core/DeviceDetector.h
     core/AppLibrary.h
     core/BackupManager.h
+    core/LogBridge.h
 
     organizer/OrganizerEntry.h
     organizer/SiboParser.h
@@ -60,10 +64,12 @@ set(HEADERS
     ui/AppManagerWidget.h
     ui/AppStoreWidget.h
     ui/FileTransferDialog.h
+    ui/GetTransferDialog.h
     ui/MultiSelectFileDialog.h
     ui/BackupConfigDialog.h
     ui/BackupSelectionDialog.h
     ui/BackupTransferDialog.h
+    ui/LogsWidget.h
 )
 
 add_executable(psiconnect ${SOURCES} ${HEADERS})

@@ -2,6 +2,7 @@
 #include "core/ConnectionManager.h"
 #include "core/PlpConnection.h"
 #include "FileTransferDialog.h"
+#include "GetTransferDialog.h"
 #include "MultiSelectFileDialog.h"
 
 #include "rfsv.h"
@@ -21,9 +22,9 @@
 #include <QAbstractItemView>
 #include <QVBoxLayout>
 #include <QStandardPaths>
+#include <QDir>
 
 #include <algorithm>
-#include <functional>
 
 FileManagerWidget::FileManagerWidget(ConnectionManager *cm, QWidget *parent)
     : QWidget(parent)
@@ -70,11 +71,11 @@ void FileManagerWidget::setupUi()
     connect(m_tree, &QTreeWidget::itemExpanded, this, &FileManagerWidget::onItemExpanded);
     connect(m_tree, &QTreeWidget::currentItemChanged,
             this, [this](QTreeWidgetItem *item) {
-        // Enable Get/Delete only when a file (not a drive root or directory) is selected
-        const bool isFile = item
+        // Enable Get for files or directories, Delete uses multi-selection logic.
+        const bool hasRemotePath = item
             && !item->data(0, Qt::UserRole + 1).toString().isEmpty()
-            && item->childCount() == 0;  // directories have a placeholder child
-        m_getBtn->setEnabled(isFile && m_connectionManager->isConnected());
+            && item->data(0, Qt::UserRole).toString().isEmpty();
+        m_getBtn->setEnabled(hasRemotePath && m_connectionManager->isConnected());
     });
     connect(m_tree, &QTreeWidget::itemSelectionChanged, this, [this]() {
         if (!m_connectionManager->isConnected()) {
@@ -146,7 +147,8 @@ void FileManagerWidget::refreshDrives()
     }
     // Expand all drives automatically so the user sees content immediately
     m_tree->expandAll();
-    m_statusLabel->setText(tr("%1 drive(s) found.").arg(m_tree->topLevelItemCount()));}
+    m_statusLabel->setText(tr("%1 drive(s) found.").arg(m_tree->topLevelItemCount()));
+}
 
 void FileManagerWidget::onItemExpanded(QTreeWidgetItem *item)
 {
@@ -181,11 +183,11 @@ void FileManagerWidget::populateDirectory(QTreeWidgetItem *parent, const QString
     for (const auto &entry : entries) {
         auto *item = new QTreeWidgetItem(parent);
         const QString name = QString::fromStdString(entry.getName());
+        const bool isDir = (entry.getAttr() & RFSV::PSI_A_DIR) != 0;
         item->setText(0, name);
-        item->setText(1, QString::number(entry.getSize()));
+        item->setText(1, isDir ? QStringLiteral("<DIR>") : QString::number(entry.getSize()));
         // Date/time from PsiTime
         item->setText(2, QString());
-        const bool isDir = (entry.getAttr() & RFSV::PSI_A_DIR) != 0;
         if (isDir) {
             item->setData(0, Qt::UserRole + 1, path + name + QLatin1Char('\\'));
             item->addChild(new QTreeWidgetItem({ tr("Loading…") }));
@@ -202,29 +204,35 @@ void FileManagerWidget::onGetFile()
     const QString remotePath = item->data(0, Qt::UserRole + 1).toString();
     if (remotePath.isEmpty()) return;
 
-    const QString localPath = QFileDialog::getSaveFileName(
-        this, tr("Save File As"), item->text(0));
-    if (localPath.isEmpty()) return;
-
     RFSV *fs = m_connectionManager->connection()->rfsvHandle();
     if (!fs) return;
 
-    m_progressBar->setVisible(true);
-    m_progressBar->setValue(0);
-    m_statusLabel->setText(tr("Copying %1\u2026").arg(item->text(0)));
+    const bool isDir = remotePath.endsWith(QLatin1Char('\\'));
+    if (!isDir) {
+        const QString localPath = QFileDialog::getSaveFileName(
+            this, tr("Save File As"), item->text(0));
+        if (localPath.isEmpty()) return;
 
-    const Enum<RFSV::errs> err = fs->copyFromPsion(remotePath.toStdString().c_str(),
-                                                    localPath.toStdString().c_str(),
-                                                    nullptr, nullptr);
-    m_progressBar->setVisible(false);
-    if (err == RFSV::E_PSI_GEN_NONE) {
-        m_statusLabel->setText(tr("File saved to %1").arg(localPath));
-    } else {
-        QMessageBox::warning(this, tr("Error"),
-            tr("Failed to copy %1 (error %2)").arg(remotePath)
-               .arg(QString::fromStdString(err.toString())));
-        m_statusLabel->clear();
+        auto *dlg = new GetTransferDialog(fs, remotePath, localPath, false, this);
+        dlg->exec();
+        delete dlg;
+        return;
     }
+
+    // Directory download: copy recursively while preserving structure.
+    const QString localRoot = QFileDialog::getExistingDirectory(
+        this, tr("Select Destination Folder"), QStandardPaths::writableLocation(QStandardPaths::HomeLocation));
+    if (localRoot.isEmpty()) return;
+
+    QString dirName = remotePath;
+    while (dirName.endsWith(QLatin1Char('\\'))) dirName.chop(1);
+    const int sep = dirName.lastIndexOf(QLatin1Char('\\'));
+    dirName = (sep >= 0) ? dirName.mid(sep + 1) : item->text(0);
+    const QString localBaseDir = QDir::cleanPath(localRoot + QLatin1Char('/') + dirName);
+
+    auto *dlg = new GetTransferDialog(fs, remotePath, localBaseDir, true, this);
+    dlg->exec();
+    delete dlg;
 }
 
 void FileManagerWidget::onPutFile()

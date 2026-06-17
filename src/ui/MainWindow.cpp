@@ -5,12 +5,14 @@
 #include "OrganizerWidget.h"
 #include "AppManagerWidget.h"
 #include "AppStoreWidget.h"
+#include "LogsWidget.h"
 
 #include "core/ProfileManager.h"
 #include "core/ConnectionManager.h"
 #include "core/DeviceDetector.h"
 #include "core/AppLibrary.h"
 #include "core/PdaProfile.h"
+#include "core/LogBridge.h"
 
 #include <QAction>
 #include <QApplication>
@@ -78,6 +80,7 @@ void MainWindow::setupUi()
         tr("Organizer"),
         tr("App Manager"),
         tr("App Store"),
+        tr("Logs"),
     };
     for (const auto &p : pages)
         m_sidebar->addItem(p);
@@ -93,12 +96,14 @@ void MainWindow::setupUi()
     m_appManagerWidget  = new AppManagerWidget(m_connectionManager, m_stack);
     m_appStoreWidget    = new AppStoreWidget(m_appLibrary,
                                              m_connectionManager, m_stack);
+    m_logsWidget        = new LogsWidget(m_stack);
 
     m_stack->addWidget(m_dashboardWidget);
     m_stack->addWidget(m_fileManagerWidget);
     m_stack->addWidget(m_organizerWidget);
     m_stack->addWidget(m_appManagerWidget);
     m_stack->addWidget(m_appStoreWidget);
+    m_stack->addWidget(m_logsWidget);
 
     rootLayout->addWidget(m_sidebar);
     rootLayout->addWidget(m_stack, 1);
@@ -115,6 +120,9 @@ void MainWindow::setupUi()
             this, &MainWindow::onNewProfile);
     connect(m_dashboardWidget, &DashboardWidget::editProfileRequested,
             this, &MainWindow::onEditProfile);
+
+        connect(LogBridge::instance(), &LogBridge::lineReady,
+            m_logsWidget, &LogsWidget::appendLog);
 }
 
 void MainWindow::setupActions()

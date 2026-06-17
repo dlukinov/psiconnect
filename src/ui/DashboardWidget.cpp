@@ -25,6 +25,7 @@
 #include <QScrollArea>
 #include <QVBoxLayout>
 #include <QDir>
+#include <QTimer>
 
 DashboardWidget::DashboardWidget(ProfileManager *pm,
                                   ConnectionManager *cm,
@@ -77,6 +78,7 @@ void DashboardWidget::setupUi()
     auto *btnRow = new QHBoxLayout;
     m_connectBtn    = new QPushButton(tr("Connect"),    detailPanel);
     m_disconnectBtn = new QPushButton(tr("Disconnect"), detailPanel);
+    m_refreshInfoBtn = new QPushButton(tr("Refresh Info"), detailPanel);
     m_backupSettingsBtn = new QPushButton(tr("Backup Settings"), detailPanel);
     m_backupBtn     = new QPushButton(tr("Backup"), detailPanel);
     m_restoreBtn    = new QPushButton(tr("Restore"), detailPanel);
@@ -84,6 +86,7 @@ void DashboardWidget::setupUi()
     m_deleteBtn     = new QPushButton(tr("Delete"),     detailPanel);
 
     m_disconnectBtn->setEnabled(false);
+    m_refreshInfoBtn->setEnabled(false);
     m_backupSettingsBtn->setEnabled(false);
     m_backupBtn->setEnabled(false);
     m_restoreBtn->setEnabled(false);
@@ -93,6 +96,7 @@ void DashboardWidget::setupUi()
 
     btnRow->addWidget(m_connectBtn);
     btnRow->addWidget(m_disconnectBtn);
+    btnRow->addWidget(m_refreshInfoBtn);
     btnRow->addWidget(m_backupSettingsBtn);
     btnRow->addWidget(m_backupBtn);
     btnRow->addWidget(m_restoreBtn);
@@ -119,6 +123,7 @@ void DashboardWidget::setupUi()
             this, &DashboardWidget::onProfileSelectionChanged);
     connect(m_connectBtn,    &QPushButton::clicked, this, &DashboardWidget::onConnectClicked);
     connect(m_disconnectBtn, &QPushButton::clicked, this, &DashboardWidget::disconnectRequested);
+    connect(m_refreshInfoBtn, &QPushButton::clicked, this, &DashboardWidget::onRefreshDeviceInfoClicked);
     connect(m_backupSettingsBtn, &QPushButton::clicked, this, &DashboardWidget::onBackupSettingsClicked);
     connect(m_backupBtn,     &QPushButton::clicked, this, &DashboardWidget::onBackupClicked);
     connect(m_restoreBtn,    &QPushButton::clicked, this, &DashboardWidget::onRestoreClicked);
@@ -210,10 +215,13 @@ void DashboardWidget::onDeviceConnected(PdaProfile *profile)
                            .arg(profile->name()));
     m_connectBtn->setEnabled(false);
     m_disconnectBtn->setEnabled(true);
+    m_refreshInfoBtn->setEnabled(true);
     m_backupSettingsBtn->setEnabled(true);
     m_backupBtn->setEnabled(true);
     m_restoreBtn->setEnabled(true);
-    fetchDeviceInfo();
+    m_infoRetryCount = 0;
+    // Delay first fetch slightly to avoid racing late-initializing handles.
+    QTimer::singleShot(400, this, &DashboardWidget::fetchDeviceInfo);
 }
 
 void DashboardWidget::onDeviceDisconnected()
@@ -222,9 +230,17 @@ void DashboardWidget::onDeviceDisconnected()
     m_statusLabel->setText(tr("<span style='color:gray'>&#9679; Not connected</span>"));
     m_connectBtn->setEnabled(selectedProfile() != nullptr);
     m_disconnectBtn->setEnabled(false);
+    m_refreshInfoBtn->setEnabled(false);
     m_backupSettingsBtn->setEnabled(false);
     m_backupBtn->setEnabled(false);
     m_restoreBtn->setEnabled(false);
+    m_infoRetryCount = 0;
+}
+
+void DashboardWidget::onRefreshDeviceInfoClicked()
+{
+    m_infoRetryCount = 0;
+    fetchDeviceInfo();
 }
 
 void DashboardWidget::onBackupSettingsClicked()
@@ -407,10 +423,14 @@ static int battPercent(unsigned long voltage, unsigned long maxVoltage)
 
 void DashboardWidget::fetchDeviceInfo()
 {
+    if (!m_connectionManager->isConnected()) return;
     if (m_infoWatcher->isRunning()) return;
 
-    RPCS *rpc = m_connectionManager->connection()->rpcsHandle();
-    RFSV *fs  = m_connectionManager->connection()->rfsvHandle();
+    auto *conn = m_connectionManager->connection();
+    if (!conn) return;
+
+    RPCS *rpc = conn->rpcsHandle();
+    RFSV *fs  = conn->rfsvHandle();
     if (!fs) return;
 
     QFuture<DeviceInfoWidget::DeviceData> fut = QtConcurrent::run([rpc, fs]() {
@@ -480,6 +500,33 @@ void DashboardWidget::fetchDeviceInfo()
             }
         }
 
+        // Psion devices use shared RAM and RAM-drive semantics; drive M:
+        // is the best practical source for "RAM" usage in the dashboard.
+        // Prefer M:, otherwise fall back to any drive reported as RAM media.
+        DeviceInfoWidget::DriveInfo ramDrive;
+        bool haveRamDrive = false;
+        for (const auto &drv : d.drives) {
+            if (drv.letter.compare(QStringLiteral("M"), Qt::CaseInsensitive) == 0) {
+                ramDrive = drv;
+                haveRamDrive = true;
+                break;
+            }
+        }
+        if (!haveRamDrive) {
+            for (const auto &drv : d.drives) {
+                if (drv.isRam) {
+                    ramDrive = drv;
+                    haveRamDrive = true;
+                    break;
+                }
+            }
+        }
+        if (haveRamDrive && ramDrive.totalBytes > 0) {
+            d.ramTotal = ramDrive.totalBytes;
+            d.ramFree = ramDrive.freeBytes;
+            d.ramDisk = ramDrive.totalBytes;
+        }
+
         return d;
     });
 
@@ -488,5 +535,14 @@ void DashboardWidget::fetchDeviceInfo()
 
 void DashboardWidget::onDeviceInfoReady()
 {
-    m_deviceInfoWidget->populate(m_infoWatcher->result());
+    if (!m_connectionManager->isConnected()) return;
+
+    const auto data = m_infoWatcher->result();
+    m_deviceInfoWidget->populate(data);
+
+    // Retry a few times if data appears incomplete right after connect.
+    if (data.drives.isEmpty() && m_infoRetryCount < 3) {
+        ++m_infoRetryCount;
+        QTimer::singleShot(800, this, &DashboardWidget::fetchDeviceInfo);
+    }
 }
