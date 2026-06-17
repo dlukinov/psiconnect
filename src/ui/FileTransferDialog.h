@@ -30,8 +30,11 @@ private slots:
     void onTransferFinished();
 
 private:
+    enum FileAction { Skip, Replace, SkipAll, ReplaceAll, Cancel };
+    
     void startTransfer();
     void transferWorker();
+    FileAction checkFileExists(const QString &remotePath);
 
     RFSV *m_fs;
     QStringList m_sources;
@@ -50,4 +53,5 @@ private:
     qulonglong m_currentFileTotal;
     int m_totalFiles;
     int m_filesCompleted;
+    FileAction m_fileActionOverride;  // For "Replace All" / "Skip All"
 };

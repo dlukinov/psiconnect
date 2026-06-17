@@ -39,6 +39,7 @@ FileTransferDialog::FileTransferDialog(RFSV *fs, const QStringList &sources, con
     , m_currentFileTotal(0)
     , m_totalFiles(0)
     , m_filesCompleted(0)
+    , m_fileActionOverride(Skip)
 {
     setWindowTitle(tr("Transferring files"));
     setModal(true);
@@ -193,14 +194,18 @@ void FileTransferDialog::transferWorker()
     for (const QString &src : m_sources) {
         QFileInfo sfi(src);
         if (sfi.isDir()) {
-            // iterate recursively and map to remote
-            const QString base = QDir(src).absolutePath();
+            // For a directory, preserve its name in the remote path
+            // e.g., /home/user/docs -> M:\Documents\docs\<files inside>
+            const QString dirName = sfi.fileName();
+            const QString destWithDirName = m_destDir + dirName + QLatin1Char('\\');
+            
             QDirIterator it(src, QDir::Files, QDirIterator::Subdirectories);
             while (it.hasNext()) {
                 it.next();
                 const QString lp = it.filePath();
-                const QString relative = QDir(base).relativeFilePath(lp).replace(QLatin1Char('/'), QLatin1Char('\\'));
-                QString remote = m_destDir + relative;
+                // Get path relative to the selected directory
+                const QString relative = QDir(src).relativeFilePath(lp).replace(QLatin1Char('/'), QLatin1Char('\\'));
+                QString remote = destWithDirName + relative;
                 FilePair f;
                 f.local = lp;
                 f.remote = remote;
@@ -251,6 +256,36 @@ void FileTransferDialog::transferWorker()
     int index = 1;
     for (const auto &fp : queue) {
         if (m_cancelFlag.load()) break;
+        
+        // Check if file already exists on destination
+        if (m_fileActionOverride == Skip) {
+            m_fileActionOverride = Skip;  // Reset for next file (unless overridden)
+        }
+        
+        FileAction action = Skip;
+        if (m_fileActionOverride == SkipAll) {
+            action = SkipAll;
+        } else if (m_fileActionOverride == ReplaceAll) {
+            action = ReplaceAll;
+        } else {
+            action = checkFileExists(fp.remote);
+        }
+        
+        if (action == Skip || action == SkipAll) {
+            // User chose to skip this file
+            m_filesCompleted++;
+            index++;
+            if (action == SkipAll) m_fileActionOverride = SkipAll;
+            continue;
+        }
+        if (action == Cancel) {
+            m_cancelFlag.store(true);
+            break;
+        }
+        if (action == ReplaceAll) {
+            m_fileActionOverride = ReplaceAll;
+        }
+        
         const QString remoteName = QFileInfo(fp.local).fileName();
         QMetaObject::invokeMethod(this, [this, remoteName, fp, index]() {
             onStartFile(remoteName, fp.size, index);
@@ -274,3 +309,39 @@ void FileTransferDialog::transferWorker()
         index++;
     }
 }
+
+FileTransferDialog::FileAction FileTransferDialog::checkFileExists(const QString &remotePath)
+{
+    // Try to get attributes of the remote file to see if it exists
+    uint32_t attr;
+    const Enum<RFSV::errs> err = m_fs->fgetattr(remotePath.toStdString().c_str(), attr);
+    
+    if (err == RFSV::E_PSI_GEN_NONE) {
+        // File exists, ask user what to do
+        FileAction result = Skip;
+        QMetaObject::invokeMethod(this, [this, remotePath, &result]() {
+            const int btn = QMessageBox::question(this, tr("File Exists"),
+                tr("File already exists on device:\n%1\n\nDo you want to replace it?").arg(remotePath),
+                QMessageBox::Yes | QMessageBox::YesAll | QMessageBox::No | QMessageBox::NoAll | QMessageBox::Cancel,
+                QMessageBox::No);
+            
+            if (btn == QMessageBox::Yes) {
+                result = Replace;
+            } else if (btn == QMessageBox::YesAll) {
+                result = ReplaceAll;
+            } else if (btn == QMessageBox::No) {
+                result = Skip;
+            } else if (btn == QMessageBox::NoAll) {
+                result = SkipAll;
+            } else {
+                result = Cancel;
+            }
+        }, Qt::BlockingQueuedConnection);
+        
+        return result;
+    }
+    
+    // File doesn't exist, safe to proceed
+    return Replace;
+}
+
