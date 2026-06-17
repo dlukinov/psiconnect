@@ -234,9 +234,12 @@ void DashboardWidget::fetchDeviceInfo()
     QFuture<DeviceInfoWidget::DeviceData> fut = QtConcurrent::run([rpc, fs]() {
         DeviceInfoWidget::DeviceData d;
 
-        // ── Machine info ──────────────────────────────────────────────────────
+        // ── Machine info (EPOC/RPCS32 only; SIBO returns E_PSI_NOT_SIBO) ─────
         RPCS::machineInfo mi{};
-        if (rpc->getMachineInfo(mi) == RFSV::E_PSI_GEN_NONE) {
+        const bool hasMachineInfo =
+            (rpc->getMachineInfo(mi) == RFSV::E_PSI_GEN_NONE);
+
+        if (hasMachineInfo) {
             d.machineName = QString::fromLatin1(mi.machineName);
             d.machineType = QString::fromStdString(mi.machineType.toString());
             d.romVersion  = QStringLiteral("%1.%2 (build %3)")
@@ -254,9 +257,13 @@ void DashboardWidget::fetchDeviceInfo()
             d.backupBattery.statusText  = battStateStr(mi.backupBatteryStatus);
             d.backupBattery.percent     = battPercent(mi.backupBatteryVoltage,
                                                       mi.backupBatteryMaxVoltage);
+        } else {
+            // SIBO/Series 3 — basic identification only
+            d.machineType = QObject::tr("SIBO device");
+            d.machineName = QObject::tr("(detailed info not available on SIBO)");
         }
 
-        // ── Drive list ────────────────────────────────────────────────────────
+        // ── Drive list (works on both SIBO and EPOC) ─────────────────────────
         std::vector<Drive> drives;
         if (fs->drives(drives) == RFSV::E_PSI_GEN_NONE) {
             for (auto &drv : drives) {

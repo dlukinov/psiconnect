@@ -86,7 +86,8 @@ void FileManagerWidget::onDeviceDisconnected()
     m_refreshBtn->setEnabled(false);
     m_getBtn->setEnabled(false);
     m_putBtn->setEnabled(false);
-    m_deleteBtn->setEnabled(false);    m_statusLabel->setText(tr("Not connected."));
+    m_deleteBtn->setEnabled(false);
+    m_statusLabel->setText(tr("Not connected."));
 }
 
 void FileManagerWidget::refreshDrives()
@@ -120,7 +121,9 @@ void FileManagerWidget::refreshDrives()
         // Placeholder child to show expand arrow
         driveItem->addChild(new QTreeWidgetItem({ tr("Loading…") }));
     }
-}
+    // Expand all drives automatically so the user sees content immediately
+    m_tree->expandAll();
+    m_statusLabel->setText(tr("%1 drive(s) found.").arg(m_tree->topLevelItemCount()));}
 
 void FileManagerWidget::onItemExpanded(QTreeWidgetItem *item)
 {
