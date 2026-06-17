@@ -65,4 +65,6 @@ private:
     QPushButton  *m_deleteBtn;
     QLabel       *m_statusLabel;
     QProgressBar *m_progressBar;
+    // Transfer dialog exists separately to run async transfers
+    void launchTransferDialog(RFSV *fs, const QStringList &sources, const QString &destDir);
 };

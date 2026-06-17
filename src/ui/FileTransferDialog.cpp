@@ -1,0 +1,276 @@
+#include "FileTransferDialog.h"
+#include "../core/PlpConnection.h"
+#include "../../third_party/plptools/rfsv.h"
+#include "../../third_party/plptools/drive.h"
+#include <QSet>
+
+#include <QBoxLayout>
+#include <QLabel>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QFuture>
+#include <QtConcurrent>
+#include <QFutureWatcher>
+#include <QFileInfo>
+#include <QDirIterator>
+#include <QMessageBox>
+
+#include <atomic>
+#include <algorithm>
+
+static int cpCallbackBridge(void *ctx, uint32_t total)
+{
+    if (!ctx) return 1;
+    auto *dlg = static_cast<FileTransferDialog *>(ctx);
+    dlg->onChunkProgress(total);
+    return dlg->isCancelled() ? 0 : 1;
+}
+
+FileTransferDialog::FileTransferDialog(RFSV *fs, const QStringList &sources, const QString &destDir, QWidget *parent)
+    : QDialog(parent)
+    , m_fs(fs)
+    , m_sources(sources)
+    , m_destDir(destDir)
+    , m_watcher(new QFutureWatcher<void>(this))
+    , m_cancelFlag(false)
+    , m_totalBytes(0)
+    , m_transferredBytes(0)
+    , m_currentFileTransferred(0)
+    , m_currentFileTotal(0)
+    , m_totalFiles(0)
+    , m_filesCompleted(0)
+{
+    setWindowTitle(tr("Transferring files"));
+    setModal(true);
+    resize(480, 160);
+
+    auto *root = new QVBoxLayout(this);
+    m_statusLabel = new QLabel(this);
+    m_overallBar = new QProgressBar(this);
+    m_fileBar = new QProgressBar(this);
+    m_cancelBtn = new QPushButton(tr("Cancel"), this);
+
+    m_overallBar->setRange(0, 100);
+    m_fileBar->setRange(0, 100);
+
+    root->addWidget(m_statusLabel);
+    root->addWidget(m_overallBar);
+    root->addWidget(m_fileBar);
+    root->addStretch();
+    root->addWidget(m_cancelBtn, 0, Qt::AlignRight);
+
+    connect(m_cancelBtn, &QPushButton::clicked, this, &FileTransferDialog::onCancelClicked);
+    connect(m_watcher, &QFutureWatcher<void>::finished, this, &FileTransferDialog::onTransferFinished);
+
+    startTransfer();
+}
+
+FileTransferDialog::~FileTransferDialog()
+{
+    m_cancelFlag.store(true);
+    if (m_watcher->isRunning()) {
+        m_watcher->waitForFinished();
+    }
+}
+
+void FileTransferDialog::onCancelClicked()
+{
+    m_cancelFlag.store(true);
+    m_statusLabel->setText(tr("Cancelling…"));
+    m_cancelBtn->setEnabled(false);
+}
+
+void FileTransferDialog::onChunkProgress(qulonglong delta)
+{
+    // The plptools callback provides cumulative bytes for current file.
+    // We map it to per-file and overall progress.
+    m_currentFileTransferred = delta;
+    if (m_currentFileTotal > 0) {
+        const int v = int((m_currentFileTransferred * 100) / m_currentFileTotal);
+        QMetaObject::invokeMethod(m_fileBar, "setValue", Qt::QueuedConnection, Q_ARG(int, v));
+    }
+    const qulonglong overall = m_transferredBytes + m_currentFileTransferred;
+    if (m_totalBytes > 0) {
+        const int ov = int((overall * 100) / m_totalBytes);
+        QMetaObject::invokeMethod(m_overallBar, "setValue", Qt::QueuedConnection, Q_ARG(int, ov));
+    }
+}
+
+void FileTransferDialog::onStartFile(const QString &remoteName, qulonglong fileSize, int index)
+{
+    m_currentFileTotal = fileSize;
+    m_currentFileTransferred = 0;
+    m_statusLabel->setText(tr("Uploading %1 (%2/%3)").arg(remoteName).arg(index).arg(m_totalFiles));
+    QMetaObject::invokeMethod(m_fileBar, "setValue", Qt::QueuedConnection, Q_ARG(int, 0));
+}
+
+void FileTransferDialog::onFileCompleted(const QString &remoteName)
+{
+    m_filesCompleted++;
+    m_transferredBytes += m_currentFileTotal;
+    m_currentFileTotal = 0;
+    m_currentFileTransferred = 0;
+    // update overall bar
+    if (m_totalBytes > 0) {
+        const int ov = int((m_transferredBytes * 100) / m_totalBytes);
+        QMetaObject::invokeMethod(m_overallBar, "setValue", Qt::QueuedConnection, Q_ARG(int, ov));
+    }
+}
+
+void FileTransferDialog::showError(const QString &msg)
+{
+    QMessageBox::critical(this, tr("Error"), msg);
+}
+
+void FileTransferDialog::onTransferFinished()
+{
+    if (isCancelled()) {
+        m_statusLabel->setText(tr("Transfer cancelled."));
+    } else {
+        m_statusLabel->setText(tr("Transfer complete."));
+    }
+    m_cancelBtn->setText(tr("Close"));
+    m_cancelBtn->setEnabled(true);
+    connect(m_cancelBtn, &QPushButton::clicked, this, &QDialog::accept);
+}
+
+void FileTransferDialog::startTransfer()
+{
+    // Launch the worker in a QtConcurrent thread
+    QFuture<void> f = QtConcurrent::run([this]() { transferWorker(); });
+    m_watcher->setFuture(f);
+}
+
+static qulonglong computeLocalSize(const QStringList &sources)
+{
+    qulonglong total = 0;
+    for (const QString &s : sources) {
+        QFileInfo fi(s);
+        if (fi.isDir()) {
+            QDirIterator it(s, QDir::Files, QDirIterator::Subdirectories);
+            while (it.hasNext()) {
+                it.next();
+                total += QFileInfo(it.filePath()).size();
+            }
+        } else if (fi.isFile()) {
+            total += fi.size();
+        }
+    }
+    return total;
+}
+
+void FileTransferDialog::transferWorker()
+{
+    // 1) Compute total bytes
+    m_totalBytes = computeLocalSize(m_sources);
+    if (m_totalBytes == 0) {
+        QMetaObject::invokeMethod(this, [this]() { showError(tr("No files selected for transfer.")); }, Qt::QueuedConnection);
+        return;
+    }
+
+    // 2) Check remote free space on destination drive
+    // destDir like "M:\path\". extract drive letter
+    if (m_destDir.isEmpty()) {
+        QMetaObject::invokeMethod(this, [this]() { showError(tr("Destination directory is empty.")); }, Qt::QueuedConnection);
+        return;
+    }
+
+    const char driveLetter = m_destDir.at(0).toLatin1();
+    Drive dinfo;
+    if (m_fs->devinfo(driveLetter, dinfo) != RFSV::E_PSI_GEN_NONE) {
+        QMetaObject::invokeMethod(this, [this]() { showError(tr("Failed to query destination drive information.")); }, Qt::QueuedConnection);
+        return;
+    }
+    const qulonglong freeBytes = dinfo.getSpace();
+    if (freeBytes < m_totalBytes) {
+        QMetaObject::invokeMethod(this, [this]() { showError(tr("Not enough space on destination drive.")); }, Qt::QueuedConnection);
+        return;
+    }
+
+    // 3) Flatten list of (localPath, remotePath) preserving directory structure
+    struct FilePair { QString local; QString remote; qulonglong size; };
+    QList<FilePair> queue;
+    for (const QString &src : m_sources) {
+        QFileInfo sfi(src);
+        if (sfi.isDir()) {
+            // iterate recursively and map to remote
+            const QString base = QDir(src).absolutePath();
+            QDirIterator it(src, QDir::Files, QDirIterator::Subdirectories);
+            while (it.hasNext()) {
+                it.next();
+                const QString lp = it.filePath();
+                const QString relative = QDir(base).relativeFilePath(lp).replace(QLatin1Char('/'), QLatin1Char('\\'));
+                QString remote = m_destDir + relative;
+                FilePair f;
+                f.local = lp;
+                f.remote = remote;
+                f.size = QFileInfo(lp).size();
+                queue.append(f);
+            }
+        } else if (sfi.isFile()) {
+            QString remote = m_destDir + sfi.fileName();
+            FilePair f;
+            f.local = src;
+            f.remote = remote;
+            f.size = (qulonglong)sfi.size();
+            queue.append(f);
+        }
+    }
+
+    m_totalFiles = queue.size();
+    m_filesCompleted = 0;
+
+    if (m_cancelFlag.load()) return;
+
+    // 4) Create all remote directories BEFORE copying any files
+    // Extract all unique directories from the queue
+    QSet<QString> dirsSet;
+    for (const auto &fp : queue) {
+        int idx = fp.remote.lastIndexOf(QLatin1Char('\\'));
+        while (idx > 0) {
+            const QString d = fp.remote.left(idx + 1);
+            dirsSet.insert(d);
+            idx = d.lastIndexOf(QLatin1Char('\\'), idx - 1);
+        }
+    }
+    
+    // Sort directories by length (parents before children)
+    QList<QString> dirs = dirsSet.values();
+    std::sort(dirs.begin(), dirs.end(), [](const QString &a, const QString &b){
+        return a.size() < b.size();
+    });
+    
+    // Create all directories before starting file copies
+    for (const QString &d : dirs) {
+        if (m_cancelFlag.load()) return;
+        const Enum<RFSV::errs> r = m_fs->mkdir(d.toStdString().c_str());
+        Q_UNUSED(r);  // mkdir succeeds even if dir already exists
+    }
+
+    // 5) Perform uploads sequentially with callback
+    int index = 1;
+    for (const auto &fp : queue) {
+        if (m_cancelFlag.load()) break;
+        const QString remoteName = QFileInfo(fp.local).fileName();
+        QMetaObject::invokeMethod(this, [this, remoteName, fp, index]() {
+            onStartFile(remoteName, fp.size, index);
+        }, Qt::QueuedConnection);
+
+        m_currentFileTotal = fp.size;
+        m_currentFileTransferred = 0;
+
+        const Enum<RFSV::errs> err = m_fs->copyToPsion(fp.local.toStdString().c_str(),
+                                                      fp.remote.toStdString().c_str(),
+                                                      this, &cpCallbackBridge);
+
+        if (err != RFSV::E_PSI_GEN_NONE) {
+            const QString msg = tr("Failed to upload %1: %2").arg(fp.local).arg(QString::fromStdString(err.toString()));
+            QMetaObject::invokeMethod(this, [this, msg]() { showError(msg); }, Qt::QueuedConnection);
+            break;
+        }
+
+        const QString remote = fp.remote;
+        QMetaObject::invokeMethod(this, [this, remote]() { onFileCompleted(remote); }, Qt::QueuedConnection);
+        index++;
+    }
+}

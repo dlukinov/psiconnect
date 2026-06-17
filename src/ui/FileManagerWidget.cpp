@@ -17,6 +17,7 @@
 #include <QPushButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+#include "FileTransferDialog.h"
 
 FileManagerWidget::FileManagerWidget(ConnectionManager *cm, QWidget *parent)
     : QWidget(parent)
@@ -272,45 +273,33 @@ void FileManagerWidget::onPutFile()
         return;
     }
 
-    // ── 3. Choose local file ──────────────────────────────────────────────────
-    const QString localPath = QFileDialog::getOpenFileName(
-        this, tr("Select File to Upload to PDA"));
-    if (localPath.isEmpty()) return;
+    // ── 3. Choose local files/directories (allow multiple) ───────────────────
+    // Use a single file dialog that allows selecting both files and directories
+    // with multi-select. Don't use native dialog to ensure consistent behavior.
+    QFileDialog fileDialog(this);
+    fileDialog.setWindowTitle(tr("Select Files or Directory to Upload"));
+    fileDialog.setFileMode(QFileDialog::ExistingFiles);
+    fileDialog.setOption(QFileDialog::DontUseNativeDialog, true);
+    fileDialog.setOption(QFileDialog::ShowDirsOnly, false);
+    fileDialog.setOption(QFileDialog::ReadOnly, true);
+    
+    if (fileDialog.exec() != QDialog::Accepted) return;
+    
+    QStringList files = fileDialog.selectedFiles();
+    if (files.isEmpty()) return;
 
-    const QFileInfo fi(localPath);
+    // Launch async transfer dialog which will perform recursive traversal,
+    // pre-calc total size, check remote free space and transfer.
+    launchTransferDialog(fs, files, destDir);
+}
 
-    // ── 4. Build remote path ──────────────────────────────────────────────────
-    // Psion paths use backslash. destDir already ends with '\'.
-    // Series 3 (SIBO) uses 8.3 filenames in practice but ncpd/rfsv handles
-    // longer names on EPOC; keep the name as-is and let the device reject it
-    // if it is too long.
-    QString remotePath = destDir + fi.fileName();
-    // Normalise separators (just in case Qt gave us forward slashes somehow)
-    remotePath.replace(QLatin1Char('/'), QLatin1Char('\\'));
-
-    // ── 5. Upload ─────────────────────────────────────────────────────────────
-    m_progressBar->setVisible(true);
-    m_progressBar->setValue(0);
-    m_statusLabel->setText(tr("Uploading %1 to %2\u2026")
-                           .arg(fi.fileName(), remotePath));
-
-    const Enum<RFSV::errs> err = fs->copyToPsion(
-        localPath.toStdString().c_str(),
-        remotePath.toStdString().c_str(),
-        nullptr, nullptr);
-
-    m_progressBar->setVisible(false);
-
-    if (err == RFSV::E_PSI_GEN_NONE) {
-        m_statusLabel->setText(tr("Uploaded to %1").arg(remotePath));
-        refreshDrives();
-    } else {
-        QMessageBox::warning(this, tr("Upload Failed"),
-            tr("Failed to upload %1 to %2\n\nError: %3")
-               .arg(fi.fileName(), remotePath,
-                    QString::fromStdString(err.toString())));
-        m_statusLabel->clear();
-    }
+void FileManagerWidget::launchTransferDialog(RFSV *fs, const QStringList &sources, const QString &destDir)
+{
+    auto *dlg = new FileTransferDialog(fs, sources, destDir, this);
+    dlg->exec();
+    delete dlg;
+    // Refresh drives in case files were added
+    refreshDrives();
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
