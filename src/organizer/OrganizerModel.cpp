@@ -94,12 +94,18 @@ QVariant OrganizerModel::data(const QModelIndex &index, int role) const
         }
     }
 
+    const bool edit = (role == Qt::EditRole);
+
     if (m_kind == Todos) {
         switch (index.column()) {
         case TdTask: return e->summary();
-        case TdDue:  return e->startDateTime().isValid()
-                          ? e->startDateTime().date().toString(QLocale().dateFormat(QLocale::ShortFormat))
-                          : QString{};
+        case TdDue:
+            if (edit)   // real date editor: round-trips through setData
+                return e->startDateTime().isValid() ? e->startDateTime().date()
+                                                    : QDate::currentDate();
+            return e->startDateTime().isValid()
+                       ? e->startDateTime().date().toString(QLocale().dateFormat(QLocale::ShortFormat))
+                       : QString{};
         case TdPriority: return e->field(QStringLiteral("priority")).toInt();
         case TdDone: return {};   // shown via the checkbox
         case TdList: return e->field(QStringLiteral("todoListName")).toString();
@@ -110,12 +116,18 @@ QVariant OrganizerModel::data(const QModelIndex &index, int role) const
     switch (index.column()) {
     case ColType:        return OrganizerEntry::typeToString(e->type());
     case ColSummary:     return e->summary();
-    case ColStartDate:   return e->startDateTime().isValid()
-                              ? e->startDateTime().toString(QLocale().dateTimeFormat(QLocale::ShortFormat))
-                             : QString{};
-    case ColEndDate:     return e->endDateTime().isValid()
-                              ? e->endDateTime().toString(QLocale().dateTimeFormat(QLocale::ShortFormat))
-                             : QString{};
+    case ColStartDate:
+        if (edit)
+            return e->startDateTime().isValid() ? e->startDateTime() : QDateTime::currentDateTime();
+        return e->startDateTime().isValid()
+                   ? e->startDateTime().toString(QLocale().dateTimeFormat(QLocale::ShortFormat))
+                   : QString{};
+    case ColEndDate:
+        if (edit)
+            return e->endDateTime().isValid() ? e->endDateTime() : QDateTime::currentDateTime();
+        return e->endDateTime().isValid()
+                   ? e->endDateTime().toString(QLocale().dateTimeFormat(QLocale::ShortFormat))
+                   : QString{};
     case ColDescription: return e->description();
     default:             return {};
     }

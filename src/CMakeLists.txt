@@ -19,6 +19,7 @@ set(SOURCES
     organizer/EpocParser.cpp
     organizer/VCalExporter.cpp
     organizer/OrganizerModel.cpp
+    organizer/OrganizerStore.cpp
 
     # UI
     ui/MainWindow.cpp
@@ -57,6 +58,7 @@ set(HEADERS
     organizer/EpocParser.h
     organizer/VCalExporter.h
     organizer/OrganizerModel.h
+    organizer/OrganizerStore.h
 
     ui/MainWindow.h
     ui/ProfileDialog.h
@@ -94,6 +96,7 @@ target_link_libraries(psiconnect PRIVATE
     Qt5::Charts
     Qt5::Xml
     Qt5::Concurrent
+    Qt5::Sql
     plp_static
 )
 

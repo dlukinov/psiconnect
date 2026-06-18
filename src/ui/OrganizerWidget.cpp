@@ -216,6 +216,7 @@ static bool mergeEntryLists(QWidget *parent,
                             const QString &groupName,
                             const QList<OrganizerEntry*> &localEntries,
                             const QList<OrganizerEntry*> &deviceEntries,
+                            const QSet<QString> &lastPushedKeys,
                             QList<OrganizerEntry*> *mergedOut,
                             MergeStats *statsOut)
 {
@@ -252,6 +253,16 @@ static bool mergeEntryLists(QWidget *parent,
                 continue;
             }
 
+            // Same identity, different content. If we pushed this entry last
+            // sync, the device copy is our old version and the local copy carries
+            // the user's edit — the app wins silently, no conflict prompt. Only a
+            // genuinely independent same-key entry (never pushed) is a conflict.
+            if (lastPushedKeys.contains(key)) {
+                statsOut->chosenLocal++;
+                mergedOut->append(local);
+                continue;
+            }
+
             statsOut->conflictCount++;
             const ConflictChoice choice = askConflictChoice(parent, groupName, local, device);
             if (choice == ConflictChoice::Cancel) {
@@ -268,8 +279,17 @@ static bool mergeEntryLists(QWidget *parent,
 
         for (int i = pairCount; i < localGroup.size(); ++i)
             mergedOut->append(localGroup.at(i));
-        for (int i = pairCount; i < deviceGroup.size(); ++i)
-            mergedOut->append(deviceGroup.at(i));
+        for (int i = pairCount; i < deviceGroup.size(); ++i) {
+            OrganizerEntry *device = deviceGroup.at(i);
+            // A device-only entry whose identity we already pushed last sync is
+            // the stale original of an app entry that was since edited (editing
+            // its date/summary changes the identity key, so it no longer pairs
+            // with the device copy). Drop it so the edit updates in place instead
+            // of re-importing the old record as a duplicate.
+            if (lastPushedKeys.contains(key))
+                continue;
+            mergedOut->append(device);
+        }
     }
 
     return true;
@@ -471,31 +491,79 @@ void OrganizerWidget::setupUi()
     connect(m_calendarWidget, &QCalendarWidget::selectionChanged,
             this, &OrganizerWidget::onCalendarDateChanged);
 
-    auto markDirty = [this]() {
+    // Any local change marks the calendar dirty and persists to the profile's db.
+    auto onChange = [this]() {
         m_calendarDirty = true;
+        saveToStore();
     };
-    connect(m_appointmentsModel, &QAbstractItemModel::dataChanged, this,
-            [markDirty](const QModelIndex &, const QModelIndex &, const QVector<int> &) { markDirty(); });
-    connect(m_todosModel, &QAbstractItemModel::dataChanged, this,
-            [markDirty](const QModelIndex &, const QModelIndex &, const QVector<int> &) { markDirty(); });
-    connect(m_appointmentsModel, &QAbstractItemModel::rowsInserted, this,
-            [markDirty](const QModelIndex &, int, int) { markDirty(); });
-    connect(m_todosModel, &QAbstractItemModel::rowsInserted, this,
-            [markDirty](const QModelIndex &, int, int) { markDirty(); });
-    connect(m_appointmentsModel, &QAbstractItemModel::rowsRemoved, this,
-            [markDirty](const QModelIndex &, int, int) { markDirty(); });
-    connect(m_todosModel, &QAbstractItemModel::rowsRemoved, this,
-            [markDirty](const QModelIndex &, int, int) { markDirty(); });
+    for (OrganizerModel *m : { m_contactsModel, m_appointmentsModel, m_todosModel }) {
+        connect(m, &QAbstractItemModel::dataChanged, this,
+                [onChange](const QModelIndex &, const QModelIndex &, const QVector<int> &) { onChange(); });
+        connect(m, &QAbstractItemModel::rowsInserted, this,
+                [onChange](const QModelIndex &, int, int) { onChange(); });
+        connect(m, &QAbstractItemModel::rowsRemoved, this,
+                [onChange](const QModelIndex &, int, int) { onChange(); });
+    }
+}
+
+void OrganizerWidget::loadFromStore()
+{
+    auto *profile = m_connectionManager ? m_connectionManager->activeProfile() : nullptr;
+    if (!profile || profile->vaultPath().isEmpty()) return;
+
+    const QString dbPath = QDir(profile->vaultPath()).filePath(QStringLiteral("organizer.db"));
+    if (!m_store.open(dbPath)) {
+        qWarning() << "OrganizerWidget: could not open store" << dbPath << ":" << m_store.errorString();
+        return;
+    }
+
+    QList<OrganizerEntry*> contacts, appointments, todos;
+    for (OrganizerEntry *e : m_store.loadEntries()) {
+        if (!e) continue;
+        switch (e->type()) {
+        case OrganizerEntry::Type::Contact:     contacts.append(e);     break;
+        case OrganizerEntry::Type::Appointment:
+        case OrganizerEntry::Type::Anniversary: appointments.append(e); break;
+        case OrganizerEntry::Type::Todo:        todos.append(e);        break;
+        default: break;
+        }
+    }
+
+    m_contactsModel->setEntries(contacts);
+    m_appointmentsModel->setEntries(appointments);
+    m_todosModel->setEntries(todos);
+    m_calendarEntries = appointments;
+    for (OrganizerEntry *t : todos) m_calendarEntries.append(t);
+    refreshCalendarDayView();
+
+    m_lastPushedKeys = m_store.loadSyncKeys();
+}
+
+void OrganizerWidget::saveToStore()
+{
+    if (!m_store.isOpen()) return;
+    QList<OrganizerEntry*> all = m_contactsModel->entries();
+    all += m_appointmentsModel->entries();
+    all += m_todosModel->entries();
+    if (!m_store.saveEntries(all))
+        qWarning() << "OrganizerWidget: save failed:" << m_store.errorString();
+    m_store.saveSyncKeys(m_lastPushedKeys);
 }
 
 void OrganizerWidget::onDeviceConnected()
 {
     m_syncBtn->setEnabled(true);
-    m_statusLabel->setText(tr("Connected. Press 'Sync' to synchronize organizer data."));
+    loadFromStore();   // show this device's locally-stored data immediately
+    auto *profile = m_connectionManager ? m_connectionManager->activeProfile() : nullptr;
+    m_statusLabel->setText(profile
+        ? tr("Connected to %1. Press 'Sync' to synchronize organizer data.").arg(profile->name())
+        : tr("Connected. Press 'Sync' to synchronize organizer data."));
 }
 
 void OrganizerWidget::onDeviceDisconnected()
 {
+    saveToStore();     // persist before tearing down
+    m_store.close();
     m_syncBtn->setEnabled(false);
     m_contactsModel->clear();
     m_appointmentsModel->clear();
@@ -504,6 +572,7 @@ void OrganizerWidget::onDeviceDisconnected()
     m_calendarEntries.clear();
     m_calendarDirty = false;
     m_lastSiboAgendaKind = SiboAgendaKind::Unknown;
+    m_lastPushedKeys.clear();
     m_statusLabel->setText(tr("Not connected."));
 }
 
@@ -726,18 +795,21 @@ void OrganizerWidget::onSyncOrganizer()
                          tr("contact"),
                          localContacts,
                          deviceContacts,
+                         m_lastPushedKeys,
                          &mergedContacts,
                          &contactStats)
         || !mergeEntryLists(this,
                             tr("appointment"),
                             localAppointments,
                             deviceAppointments,
+                            m_lastPushedKeys,
                             &mergedAppointments,
                             &appointmentStats)
         || !mergeEntryLists(this,
                             tr("todo"),
                             localTodos,
                             deviceTodos,
+                            m_lastPushedKeys,
                             &mergedTodos,
                             &todoStats)) {
         m_progress->setVisible(false);
@@ -765,6 +837,13 @@ void OrganizerWidget::onSyncOrganizer()
         }
     }
 
+    // Remember what we just pushed so the next sync can tell a genuinely-new
+    // device entry from the stale copy of an entry that was edited here.
+    m_lastPushedKeys.clear();
+    for (OrganizerEntry *e : mergedContacts)     m_lastPushedKeys.insert(entryIdentityKey(e));
+    for (OrganizerEntry *e : mergedAppointments) m_lastPushedKeys.insert(entryIdentityKey(e));
+    for (OrganizerEntry *e : mergedTodos)        m_lastPushedKeys.insert(entryIdentityKey(e));
+
     m_contactsModel->setEntries(mergedContacts);
     m_appointmentsModel->setEntries(mergedAppointments);
     m_todosModel->setEntries(mergedTodos);
@@ -775,6 +854,8 @@ void OrganizerWidget::onSyncOrganizer()
 
     refreshCalendarDayView();
     m_calendarDirty = false;
+
+    saveToStore();   // persist the merged result + new sync snapshot locally
 
     const int totalConflicts = contactStats.conflictCount
                                + appointmentStats.conflictCount

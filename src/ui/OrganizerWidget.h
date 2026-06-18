@@ -2,7 +2,10 @@
 
 #include <QWidget>
 #include <QList>
+#include <QSet>
+#include <QString>
 #include "organizer/OrganizerEntry.h"
+#include "organizer/OrganizerStore.h"
 
 class ConnectionManager;
 class QDate;
@@ -50,6 +53,8 @@ private:
 
     void setupUi();
     void refreshCalendarDayView();
+    void loadFromStore();   // open the active profile's db and populate the models
+    void saveToStore();     // persist the models + sync snapshot to the active profile's db
     OrganizerEntry *createDefaultEntry(OrganizerEntry::Type type, const QDate &day) const;
     void addEntryToModel(OrganizerModel *model, OrganizerEntry::Type type, bool useCalendarDate);
     void duplicateFromModelSelection(QTableView *view, OrganizerModel *model);
@@ -90,4 +95,12 @@ private:
     QList<OrganizerEntry*> m_calendarEntries;
     bool m_calendarDirty{false};
     SiboAgendaKind m_lastSiboAgendaKind{SiboAgendaKind::Unknown};
+
+    // Identity keys of the entries pushed at the last successful sync, used to
+    // distinguish a genuinely-new device entry from the stale copy of an entry
+    // edited locally (whose identity key changed).
+    QSet<QString> m_lastPushedKeys;
+
+    // Per-profile local persistence (SQLite in the active profile's vault).
+    OrganizerStore m_store;
 };

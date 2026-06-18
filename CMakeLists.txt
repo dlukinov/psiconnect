@@ -29,6 +29,7 @@ find_package(Qt5 REQUIRED COMPONENTS
     Charts
     Xml
     Concurrent
+    Sql
 )
 
 # ── plptools bundled static library ────────────────────────────────────────────
