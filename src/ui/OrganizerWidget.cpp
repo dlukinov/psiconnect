@@ -13,8 +13,10 @@
 #include "rpcs.h"
 #include "Enum.h"
 
+#include <QDebug>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QCalendarWidget>
 #include <QComboBox>
 #include <QFileDialog>
@@ -68,7 +70,9 @@ static OrganizerEntry *cloneOrganizerEntry(const OrganizerEntry *src)
 static QString canonicalDateTime(const QDateTime &dt)
 {
     if (!dt.isValid()) return QStringLiteral("-");
-    return dt.toUTC().toString(Qt::ISODateWithMs);
+    // Minute precision only: the SIBO agenda format stores minutes, so anything
+    // finer would flag phantom conflicts after a download/upload round-trip.
+    return dt.toUTC().toString(QStringLiteral("yyyy-MM-ddThh:mm"));
 }
 
 static QString normalizedText(const QString &s)
@@ -115,11 +119,16 @@ static QString entryPayloadFingerprint(const OrganizerEntry *e)
 
     const QVariantMap fields = e->fields();
     for (auto it = fields.constBegin(); it != fields.constEnd(); ++it) {
+        // Skip internal SIBO/DBF format metadata (entry codes, styles, attribute
+        // bytes, raw record bytes, etc.). These are regenerated on every
+        // round-trip and would otherwise make an unchanged entry look modified.
+        if (it.key().startsWith(QLatin1String("sibo"), Qt::CaseInsensitive))
+            continue;
+
         QString value;
         const QVariant v = it.value();
-        if (v.canConvert<QDateTime>()) {
-            const QDateTime dt = v.toDateTime();
-            value = canonicalDateTime(dt);
+        if (v.type() == QVariant::DateTime) {
+            value = canonicalDateTime(v.toDateTime());
         } else {
             value = v.toString();
         }
@@ -269,9 +278,9 @@ static bool mergeEntryLists(QWidget *parent,
 OrganizerWidget::OrganizerWidget(ConnectionManager *cm, QWidget *parent)
     : QWidget(parent)
     , m_connectionManager(cm)
-    , m_contactsModel(new OrganizerModel(this))
+    , m_contactsModel(new OrganizerModel(OrganizerModel::Contacts, this))
     , m_appointmentsModel(new OrganizerModel(this))
-    , m_todosModel(new OrganizerModel(this))
+    , m_todosModel(new OrganizerModel(OrganizerModel::Todos, this))
     , m_calendarDayModel(new OrganizerModel(this))
 {
     setupUi();
@@ -697,6 +706,13 @@ void OrganizerWidget::onSyncOrganizer()
     const QList<OrganizerEntry*> localAppointments = cloneEntries(m_appointmentsModel->entries());
     const QList<OrganizerEntry*> localTodos = cloneEntries(m_todosModel->entries());
 
+    qWarning().noquote() << "[OrganizerSync] device: contacts=" << deviceContacts.size()
+                         << "appts=" << deviceAppointments.size()
+                         << "todos=" << deviceTodos.size()
+                         << "| local: contacts=" << localContacts.size()
+                         << "appts=" << localAppointments.size()
+                         << "todos=" << localTodos.size();
+
     MergeStats contactStats;
     MergeStats appointmentStats;
     MergeStats todoStats;
@@ -728,6 +744,10 @@ void OrganizerWidget::onSyncOrganizer()
         m_statusLabel->setText(tr("Sync canceled during conflict resolution."));
         return;
     }
+
+    qWarning().noquote() << "[OrganizerSync] merged: contacts=" << mergedContacts.size()
+                         << "appts=" << mergedAppointments.size()
+                         << "todos=" << mergedTodos.size();
 
     m_progress->setValue(75);
 
@@ -1055,6 +1075,12 @@ bool OrganizerWidget::pushMergedSiboToDevice(const QString &remoteAgendaPath,
         break;
     }
 
+    qWarning().noquote() << "[OrganizerSync] push SIBO: contacts=" << contacts.size()
+                         << "appts=" << appointments.size() << "todos=" << todos.size()
+                         << "variant=" << static_cast<int>(variant)
+                         << "agendaTemplate=" << (QFile::exists(localAgenda) ? "yes" : "no")
+                         << "-> remote" << remoteAgendaPath;
+
     QStringList skipped;
 
     // Writeback preserves each file's structure from the freshly-downloaded
@@ -1090,6 +1116,8 @@ bool OrganizerWidget::pushMergedSiboToDevice(const QString &remoteAgendaPath,
         const QByteArray remoteAgendaBytes = remoteAgendaPath.toLocal8Bit();
         auto err = conn->rfsvHandle()->copyToPsion(
             localAgendaPath.constData(), remoteAgendaBytes.constData(), nullptr, nullptr);
+        qWarning().noquote() << "[OrganizerSync] wrote agenda" << QFileInfo(localAgenda).size()
+                             << "bytes -> upload err=" << static_cast<int>(err);
         if (static_cast<int>(err) != 0) {
             QMessageBox::warning(this,
                                  tr("Agenda Upload Failed"),

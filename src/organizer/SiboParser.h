@@ -3,6 +3,7 @@
 #include "OrganizerEntry.h"
 
 #include <QList>
+#include <QMap>
 #include <QObject>
 #include <memory>
 #include <vector>
@@ -72,6 +73,9 @@ public:
     QString errorString() const;
     AgendaVariant detectedAgendaVariant() const;
 
+    /** To-do list definitions (internal code -> name) found in the last agenda parsed. */
+    QMap<quint8, QString> todoLists() const { return m_todoLists; }
+
 signals:
     void progressChanged(int current, int total);
 
@@ -79,6 +83,7 @@ private:
     std::vector<std::unique_ptr<OrganizerEntry>> m_entries;
     QString m_errorString;
     AgendaVariant m_detectedAgendaVariant{AgendaVariant::Unknown};
+    QMap<quint8, QString> m_todoLists;
 
     bool parseContacts(const QString &filePath);
     bool parseAgenda(const QString &filePath);

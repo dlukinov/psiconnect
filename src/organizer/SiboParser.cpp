@@ -46,15 +46,19 @@ static QString readQStr(const QByteArray &data, int offset, int *nextOffset = nu
     return QString::fromLatin1(data.mid(start, end - start));
 }
 
+// SIBO agenda day numbers count days from 1970-01-01 (verified against a
+// device-created entry: day 20621 == 2026-06-17). Using 1900 here shifted every
+// agenda date by ~70 years.
+static const QDate SIBO_DAY_EPOCH(1970, 1, 1);
+
 static QDate siboDayToDate(quint16 dayNumber)
 {
-    static const QDate siboEpoch(1900, 1, 1);
-    return dayNumber == 0xFFFF ? QDate() : siboEpoch.addDays(dayNumber);
+    return dayNumber == 0xFFFF ? QDate() : SIBO_DAY_EPOCH.addDays(dayNumber);
 }
 
 static quint16 dateToSiboDay(const QDate &date)
 {
-    static const QDate siboEpoch(1900, 1, 1);
+    const QDate &siboEpoch = SIBO_DAY_EPOCH;
     if (!date.isValid()) return 0xFFFF;
     const qint64 days = siboEpoch.daysTo(date);
     if (days < 0 || days > 0xFFFE) return 0xFFFF;
@@ -213,9 +217,11 @@ QList<OrganizerEntry*> SiboParser::parse(const QString &filePath)
     m_entries.clear();
     m_errorString.clear();
     m_detectedAgendaVariant = AgendaVariant::Unknown;
+    m_todoLists.clear();
 
     const QString lower = filePath.toLower();
     bool ok = false;
+
 
     if (lower.endsWith(QLatin1String("data.dbf")))
         ok = parseContacts(filePath);
@@ -226,11 +232,15 @@ QList<OrganizerEntry*> SiboParser::parse(const QString &filePath)
         return {};
     }
 
-    if (!ok) return {};
-
     QList<OrganizerEntry*> result;
-    for (const auto &e : m_entries)
-        result.append(e.get());
+    if (ok) {
+        for (const auto &e : m_entries)
+            result.append(e.get());
+    }
+    qWarning().noquote() << "[SiboParser] ->" << (ok ? "ok" : "FAILED")
+                         << "entries=" << result.size()
+                         << "variant=" << static_cast<int>(m_detectedAgendaVariant)
+                         << "err=" << m_errorString;
     return result;
 }
 
@@ -284,6 +294,17 @@ bool SiboParser::parseContacts(const QString &filePath)
     });
     assignContactRoles(schema);
 
+    {
+        QStringList ftypes;
+        for (quint8 t : schema.fieldTypes) ftypes << QString::number(t);
+        qWarning().noquote() << "[SiboParser] contacts headerSize=" << headerSize
+                             << "fieldTypes=[" << ftypes.join(',') << "]"
+                             << "labels=[" << schema.labels.join(',') << "]"
+                             << "dataRecords=" << static_cast<int>(dataRecords.size())
+                             << "roles last/first/phone/email="
+                             << schema.idxLast << schema.idxFirst << schema.idxPhone << schema.idxEmail;
+    }
+
     // Pass 2: decode each data record into fields, mapping the recognised roles
     // onto the contact and keeping every raw field so a later writeback can
     // reconstruct the record without losing unmodelled columns.
@@ -326,6 +347,22 @@ bool SiboParser::parseContacts(const QString &filePath)
         contact->setPhone(roleValue(schema.idxPhone));
         contact->setEmail(roleValue(schema.idxEmail));
         contact->setField(QStringLiteral("siboDbfRawFields"), rawFields);
+
+        // The table view renders summary/description, not the individual contact
+        // fields, so populate them for visibility. Writeback uses the role fields,
+        // not these, so this stays display-only.
+        const QString last = contact->lastName();
+        const QString first = contact->firstName();
+        QString display = last;
+        if (!first.isEmpty())
+            display = display.isEmpty() ? first : (last + QStringLiteral(", ") + first);
+        if (display.isEmpty())
+            display = contact->phone();
+        contact->setSummary(display);
+        QStringList desc;
+        if (!contact->phone().isEmpty()) desc << contact->phone();
+        if (!contact->email().isEmpty()) desc << contact->email();
+        contact->setDescription(desc.join(QStringLiteral(" · ")));
 
         m_entries.push_back(std::unique_ptr<OrganizerEntry>(contact));
         emit progressChanged(++done, static_cast<int>(dataRecords.size()));
@@ -608,10 +645,31 @@ bool SiboParser::parseAgenda(const QString &filePath)
             todo->setField(QStringLiteral("siboAttributes"), attrs);
             todo->setField(QStringLiteral("siboRepeating"), (attrs & 0x01) == 0);
             m_entries.push_back(std::unique_ptr<OrganizerEntry>(todo));
+        } else if (recType == 9 && recData.size() >= 3
+                   && static_cast<quint8>(recData.at(0)) == 0xFF) {
+            // To-do list definition: offset 0 = 0xFF, offset 1 = internal code,
+            // offset 2 = cstr list name.
+            const quint8 code = static_cast<quint8>(recData.at(1));
+            int nameEnd = 2;
+            while (nameEnd < recData.size() && recData.at(nameEnd) != '\0') ++nameEnd;
+            const QString name = QString::fromLatin1(recData.mid(2, nameEnd - 2)).trimmed();
+            if (!name.isEmpty())
+                m_todoLists.insert(code, name);
         }
 
         ++seen;
         emit progressChanged(seen, totalRecords);
+    }
+
+    // Resolve each to-do's list name now that all type-9 definitions are read
+    // (they can appear after the to-do records in the file).
+    for (const auto &e : m_entries) {
+        if (!e || e->type() != OrganizerEntry::Type::Todo) continue;
+        const quint8 code = static_cast<quint8>(
+            e->field(QStringLiteral("siboTodoListCode")).toUInt() & 0xFF);
+        const QString name = m_todoLists.value(code);
+        if (!name.isEmpty())
+            e->setField(QStringLiteral("todoListName"), name);
     }
 
     return true;
@@ -910,18 +968,37 @@ bool SiboParser::writeAgenda(const QString &filePath,
             quint8 attrs = 0x1F;
             if (todo && todo->isCompleted())
                 attrs &= static_cast<quint8>(~0x02);
-            appendLe16(rec, 0xFFFF);                       // undated display day
-            appendLe16(rec, 0);                            // time
-            rec.append(static_cast<char>(attrs));
-            rec.append('\0');                              // entry code
-            appendLe16(rec, 0xFFFF);                       // day to be done by
-            rec.append(static_cast<char>(todoListCode));   // internal to-do list code
+            // Keep the to-do in its original list when we know it (preserved
+            // from the device), so multiple to-do lists survive a round-trip;
+            // fall back to the template's first list for new items.
+            quint8 listCode = todoListCode;
+            const QVariant lc = entry->field(QStringLiteral("siboTodoListCode"));
+            if (lc.isValid() && !lc.isNull())
+                listCode = static_cast<quint8>(lc.toUInt() & 0xFF);
+
+            // Due date: the to-do's start datetime carries the due date (set on
+            // parse from the "done by" day). Write it back so dated to-dos keep
+            // their date instead of being reset to undated.
+            const QDateTime due = todo ? todo->startDateTime() : QDateTime();
+            const bool dated = due.isValid() && due.date().isValid();
+            const quint16 dueDayNum = dated ? dateToSiboDay(due.date()) : quint16(0xFFFF);
+            const quint16 dueMinute = (dated && due.time().isValid())
+                                          ? timeToMinutes(due.time()) : quint16(0);
+            const quint8 displayMode = dated ? 1 : 0; // 1 = show date (offset 9 bits 4-7)
             const int priority = qBound(1, todo ? todo->priority() : 5, 16);
-            rec.append(static_cast<char>((priority - 1) & 0x0F)); // priority-1 (bits 0-3)
-            appendLe32(rec, manualOrder);
+
+            appendLe16(rec, dueDayNum);                    // offset 0: day to display from
+            appendLe16(rec, dueMinute);                    // offset 2: time
+            rec.append(static_cast<char>(attrs));          // offset 4
+            rec.append('\0');                              // offset 5: entry code
+            appendLe16(rec, dueDayNum);                    // offset 6: day to be done by
+            rec.append(static_cast<char>(listCode));       // offset 8: internal to-do list code
+            rec.append(static_cast<char>(((displayMode & 0x0F) << 4)
+                                         | ((priority - 1) & 0x0F))); // offset 9
+            appendLe32(rec, manualOrder);                  // offset 10: manual order
             manualOrder += 100;
-            rec.append('\0');                              // text style
-            rec.append(writeQStr(entry->summary()));
+            rec.append('\0');                              // offset 14: text style
+            rec.append(writeQStr(entry->summary()));       // offset 15: text
             appendRecord(out, 4, rec);
         }
     }

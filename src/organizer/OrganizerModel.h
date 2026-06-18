@@ -15,6 +15,10 @@ class OrganizerModel : public QAbstractTableModel
     Q_OBJECT
 
 public:
+    // Which column set to present. Contacts and to-dos have their own fields and
+    // would look wrong in the generic event columns (Start/End/…).
+    enum Kind { Events, Contacts, Todos };
+
     enum Column {
         ColType = 0,
         ColSummary,
@@ -24,7 +28,25 @@ public:
         ColCount
     };
 
+    enum ContactColumn {
+        CcLast = 0,
+        CcFirst,
+        CcPhone,
+        CcEmail,
+        CcCount
+    };
+
+    enum TodoColumn {
+        TdTask = 0,
+        TdDue,
+        TdPriority,
+        TdDone,
+        TdList,
+        TdCount
+    };
+
     explicit OrganizerModel(QObject *parent = nullptr);
+    OrganizerModel(Kind kind, QObject *parent);
 
     void setEntries(const QList<OrganizerEntry*> &entries);
     void clear();
@@ -45,5 +67,6 @@ public:
                         int role = Qt::DisplayRole) const override;
 
 private:
+    Kind m_kind{Events};
     QList<OrganizerEntry*> m_entries;
 };
