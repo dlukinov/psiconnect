@@ -33,6 +33,7 @@
 #include <QEvent>
 #include <QPlainTextEdit>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
 #include <functional>
@@ -716,7 +717,7 @@ void OrganizerWidget::setupUi()
 
 void OrganizerWidget::loadFromStore()
 {
-    auto *profile = m_connectionManager ? m_connectionManager->activeProfile() : nullptr;
+    PdaProfile *profile = m_currentProfile;
     if (!profile || profile->vaultPath().isEmpty()) return;
 
     const QString dbPath = QDir(profile->vaultPath()).filePath(QStringLiteral("organizer.db"));
@@ -790,23 +791,8 @@ void OrganizerWidget::saveToStore()
     m_store.saveSyncBase(m_lastPushed, m_selectedDataFile);
 }
 
-void OrganizerWidget::onDeviceConnected()
+void OrganizerWidget::clearOrganizer(const QString &status)
 {
-    m_syncBtn->setEnabled(true);
-    loadFromStore();           // show this device's locally-stored data immediately
-    populateDataFileCombo();   // list \DAT\*.DBF on the device and restore the choice
-    refreshSelectedDataFileFromDevice();   // ensure the selected file's columns are current
-    auto *profile = m_connectionManager ? m_connectionManager->activeProfile() : nullptr;
-    m_statusLabel->setText(profile
-        ? tr("Connected to %1. Press 'Sync' to synchronize organizer data.").arg(profile->name())
-        : tr("Connected. Press 'Sync' to synchronize organizer data."));
-}
-
-void OrganizerWidget::onDeviceDisconnected()
-{
-    saveToStore();     // persist before tearing down
-    m_store.close();
-    m_syncBtn->setEnabled(false);
     m_contactsModel->clear();
     m_appointmentsModel->clear();
     m_todosModel->clear();
@@ -815,11 +801,86 @@ void OrganizerWidget::onDeviceDisconnected()
     m_calendarDirty = false;
     m_lastSiboAgendaKind = SiboAgendaKind::Unknown;
     m_lastPushed.clear();
-    m_todoListNames.clear();   // reloaded per-profile from the store on next connect
+    m_todoListNames.clear();
     m_dataFileCombo->clear();
     m_dataFileCombo->setEnabled(false);
     m_selectedDataFile.clear();
-    m_statusLabel->setText(tr("Not connected."));
+    m_statusLabel->setText(status);
+}
+
+void OrganizerWidget::showProfile(PdaProfile *profile)
+{
+    if (m_connected) return;               // the connected profile is authoritative
+    if (profile == m_currentProfile) return;
+
+    saveToStore();                         // persist whatever we were viewing
+    m_currentProfile = profile;
+    // Per-profile state is reloaded from this profile's store below.
+    m_selectedDataFile.clear();
+    m_todoListNames.clear();
+    m_lastPushed.clear();
+
+    if (!profile || profile->vaultPath().isEmpty()) {
+        clearOrganizer(tr("Select a profile to view its organizer data."));
+        return;
+    }
+
+    loadFromStore();                       // open this profile's store + load offline
+    populateDataFileComboOffline();
+    m_syncBtn->setEnabled(false);
+    m_statusLabel->setText(
+        tr("Viewing stored data for %1 (offline). Connect to sync.").arg(profile->name()));
+}
+
+void OrganizerWidget::onDeviceConnected()
+{
+    saveToStore();             // persist anything we were browsing offline first
+    m_connected = true;
+    m_currentProfile = m_connectionManager ? m_connectionManager->activeProfile() : nullptr;
+    // Starting fresh for this profile; the store reloads its scoped state.
+    m_selectedDataFile.clear();
+    m_todoListNames.clear();
+    m_lastPushed.clear();
+
+    m_syncBtn->setEnabled(true);
+    loadFromStore();           // show this device's locally-stored data immediately
+    populateDataFileCombo();   // list \DAT\*.DBF on the device and restore the choice
+    refreshSelectedDataFileFromDevice();   // ensure the selected file's columns are current
+    m_statusLabel->setText(m_currentProfile
+        ? tr("Connected to %1. Press 'Sync' to synchronize organizer data.").arg(m_currentProfile->name())
+        : tr("Connected. Press 'Sync' to synchronize organizer data."));
+}
+
+void OrganizerWidget::onDeviceDisconnected()
+{
+    saveToStore();     // persist before going offline
+    m_connected = false;
+    m_syncBtn->setEnabled(false);
+
+    if (m_currentProfile) {
+        // Keep showing this profile's data offline; only the device-backed bits
+        // (discovery, sync) go away. Repopulate the picker from the store.
+        populateDataFileComboOffline();
+        m_statusLabel->setText(
+            tr("Disconnected — viewing stored data for %1 (offline).").arg(m_currentProfile->name()));
+    } else {
+        clearOrganizer(tr("Not connected."));
+    }
+}
+
+void OrganizerWidget::populateDataFileComboOffline()
+{
+    QStringList files = m_store.isOpen() ? m_store.knownDataFiles() : QStringList{};
+    if (!m_selectedDataFile.isEmpty() && !files.contains(m_selectedDataFile))
+        files.prepend(m_selectedDataFile);
+
+    QSignalBlocker block(m_dataFileCombo);
+    m_dataFileCombo->clear();
+    m_dataFileCombo->addItems(files);
+    // Offline we can still switch between Data files we already hold data for.
+    m_dataFileCombo->setEnabled(files.size() > 1);
+    if (!m_selectedDataFile.isEmpty())
+        m_dataFileCombo->setCurrentText(m_selectedDataFile);
 }
 
 void OrganizerWidget::onSyncOrganizer()

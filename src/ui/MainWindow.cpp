@@ -120,6 +120,13 @@ void MainWindow::setupUi()
             this, &MainWindow::onNewProfile);
     connect(m_dashboardWidget, &DashboardWidget::editProfileRequested,
             this, &MainWindow::onEditProfile);
+    // When not connected, browsing a profile in the dashboard shows its stored
+    // organizer data offline.
+    connect(m_dashboardWidget, &DashboardWidget::profileSelected, this,
+            [this](PdaProfile *p) {
+                if (!m_connectionManager->isConnected())
+                    m_organizerWidget->showProfile(p);
+            });
 
         connect(LogBridge::instance(), &LogBridge::lineReady,
             m_logsWidget, &LogsWidget::appendLog);

@@ -3,6 +3,7 @@
 #include <QHash>
 #include <QList>
 #include <QString>
+#include <QStringList>
 #include <QtSql/QSqlDatabase>
 
 class OrganizerEntry;
@@ -64,6 +65,9 @@ public:
     /** Small key/value settings (e.g. the selected Data file path). */
     QString setting(const QString &key, const QString &defaultValue = QString()) const;
     bool setSetting(const QString &key, const QString &value);
+
+    /** Device paths of the Data files we hold stored contacts for (offline picker). */
+    QStringList knownDataFiles() const;
 
 private:
     bool ensureSchema();

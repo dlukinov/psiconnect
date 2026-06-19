@@ -12,6 +12,7 @@
 #include "organizer/OrganizerStore.h"
 
 class ConnectionManager;
+class PdaProfile;
 class QDate;
 
 QT_BEGIN_NAMESPACE
@@ -41,6 +42,8 @@ public:
 
     void onDeviceConnected();
     void onDeviceDisconnected();
+    /** Show a profile's locally-stored organizer data without a connection. */
+    void showProfile(PdaProfile *profile);
 
 private slots:
     void onSyncOrganizer();
@@ -65,6 +68,8 @@ private:
     void editEntry(OrganizerEntry *entry);   // open the full editor dialog
     QStringList discoverSiboDataFiles() const;  // \DAT\*.DBF across all device drives
     void populateDataFileCombo();               // fill the picker from the device + restore selection
+    void populateDataFileComboOffline();        // fill the picker from stored data files (no device)
+    void clearOrganizer(const QString &status); // empty all views + set a status message
     // Pull the selected Data file's current schema (and any device-only records)
     // from the device, so the table shows the file's real structure even if it
     // was never synced by this build. Read-only: never uploads. No-op offline.
@@ -124,6 +129,11 @@ private:
     // until a device is connected and a file is discovered/selected. Contacts and
     // their sync tie are persisted per this path.
     QString m_selectedDataFile;
+
+    // The profile whose stored data is currently shown (the connected profile, or
+    // a profile being browsed offline). nullptr when nothing is selected.
+    PdaProfile *m_currentProfile{nullptr};
+    bool m_connected{false};   // a device is connected (enables sync/discovery)
     SiboAgendaKind m_lastSiboAgendaKind{SiboAgendaKind::Unknown};
 
     // Identity key -> content fingerprint of each entry pushed at the last

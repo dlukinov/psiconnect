@@ -39,6 +39,8 @@ signals:
     void disconnectRequested();
     void newProfileRequested();
     void editProfileRequested(PdaProfile *profile);
+    /** Emitted when the highlighted profile changes (nullptr if none). */
+    void profileSelected(PdaProfile *profile);
 
 private slots:
     void onProfileSelectionChanged();

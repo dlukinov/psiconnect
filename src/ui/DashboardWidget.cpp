@@ -199,6 +199,7 @@ PdaProfile* DashboardWidget::selectedProfile() const
 void DashboardWidget::onProfileSelectionChanged()
 {
     PdaProfile *p = selectedProfile();
+    emit profileSelected(p);
     if (!p) {
         m_deviceInfoLabel->setText(tr("Select a profile to see details."));
         m_connectBtn->setEnabled(false);

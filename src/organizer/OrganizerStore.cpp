@@ -307,3 +307,17 @@ bool OrganizerStore::setSetting(const QString &key, const QString &value)
     }
     return true;
 }
+
+QStringList OrganizerStore::knownDataFiles() const
+{
+    QStringList files;
+    if (!m_db.isOpen()) return files;
+    QSqlQuery q(m_db);
+    if (q.exec(QStringLiteral("SELECT DISTINCT data_file FROM entries "
+                              "WHERE data_file IS NOT NULL AND data_file != '' "
+                              "ORDER BY data_file"))) {
+        while (q.next())
+            files << q.value(0).toString();
+    }
+    return files;
+}
