@@ -1,7 +1,7 @@
 #pragma once
 
+#include <QHash>
 #include <QList>
-#include <QSet>
 #include <QString>
 #include <QtSql/QSqlDatabase>
 
@@ -32,18 +32,38 @@ public:
     bool open(const QString &dbPath);
     void close();
     bool isOpen() const;
+    /** Path of the currently-open database (empty if closed). */
+    QString databasePath() const;
 
     QString errorString() const { return m_error; }
 
-    /** All stored entries (any kind), newly allocated. */
-    QList<OrganizerEntry*> loadEntries() const;
+    // Contacts are stored per Data file (a device may hold several \DAT\*.DBF
+    // databases, each with its own schema and sync tie), so the contact-related
+    // operations are scoped by the selected Data file's device path. Agenda
+    // entries (appointments / to-dos) are device-wide and stored unscoped (an
+    // empty data-file key). @p dataFile is the selected Data file's remote path.
 
-    /** Replace all stored entries with the given set (in one transaction). */
-    bool saveEntries(const QList<OrganizerEntry*> &entries);
+    /** Agenda entries (unscoped) plus the contacts belonging to @p dataFile. */
+    QList<OrganizerEntry*> loadEntries(const QString &dataFile) const;
 
-    /** Last-pushed identity keys used by the sync merge. */
-    QSet<QString> loadSyncKeys() const;
-    bool saveSyncKeys(const QSet<QString> &keys);
+    /**
+     * Replace the agenda entries and the contacts of @p dataFile with @p entries
+     * (in one transaction). Contacts tied to *other* Data files are left intact.
+     */
+    bool saveEntries(const QList<OrganizerEntry*> &entries, const QString &dataFile);
+
+    /**
+     * Last-pushed sync base: identity key -> content fingerprint of each entry
+     * pushed at the previous sync. Used by the 3-way merge to detect which side
+     * (app or device) actually changed an entry. Scoped like the entries: agenda
+     * keys are unscoped, contact keys belong to @p dataFile.
+     */
+    QHash<QString, QString> loadSyncBase(const QString &dataFile) const;
+    bool saveSyncBase(const QHash<QString, QString> &base, const QString &dataFile);
+
+    /** Small key/value settings (e.g. the selected Data file path). */
+    QString setting(const QString &key, const QString &defaultValue = QString()) const;
+    bool setSetting(const QString &key, const QString &value);
 
 private:
     bool ensureSchema();

@@ -1,5 +1,6 @@
 #include "SiboParser.h"
 #include "OrganizerEntry.h"
+#include "WordReader.h"
 
 #include <QDataStream>
 #include <QDate>
@@ -8,6 +9,7 @@
 #include <QtEndian>
 #include <QVector>
 
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -31,6 +33,18 @@ static inline quint32 readLe32(const QByteArray &data, int offset)
 {
     if (offset < 0 || offset + 4 > data.size()) return 0;
     return qFromLittleEndian<quint32>(reinterpret_cast<const uchar*>(data.constData() + offset));
+}
+
+// Decode an 8-byte little-endian IEEE-754 double (DBF "real" field).
+static inline double readLeDouble(const QByteArray &data, int offset)
+{
+    if (offset < 0 || offset + 8 > data.size()) return 0.0;
+    const quint64 bits = qFromLittleEndian<quint64>(
+        reinterpret_cast<const uchar*>(data.constData() + offset));
+    double value;
+    static_assert(sizeof(value) == sizeof(bits), "double must be 8 bytes");
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
 }
 
 static QString readQStr(const QByteArray &data, int offset, int *nextOffset = nullptr)
@@ -107,6 +121,39 @@ static void appendRecord(QByteArray &out, quint8 type, const QByteArray &payload
                          | static_cast<quint16>(payload.size() & 0x0FFF);
     appendLe16(out, header);
     out.append(payload);
+}
+
+// In a Series-3a type-5 (repeat info) record, the "position of associated entry"
+// long lives at a type-dependent offset (agenda3a.fmt). The repeat kind is in
+// bits 0-2 of byte 0: 0=daily, 1=weekly, 2=monthly-by-date, 3=monthly-by-day,
+// 4=annually. Returns -1 for an unknown kind.
+static int repeatPosFieldOffset(quint8 repeatByte)
+{
+    switch (repeatByte & 0x07) {
+    case 0: case 4: return 5;   // daily, annual
+    case 1:         return 7;   // weekly  (offset 5 weekdays, 6 first-DOW)
+    case 2:         return 9;   // monthly by date (offset 5 dates long)
+    case 3:         return 10;  // monthly by day  (offsets 5-9 week masks)
+    default:        return -1;
+    }
+}
+
+// A Series-3a entry record is: required part + text, then an optional alarm part
+// (present when attrs bit 3 is clear; fixed 11 bytes: word alarm-time + 9-byte
+// sound qstr) and an optional memo part (present when bit 4 is clear; the rest).
+// We keep both as raw bytes on the entry so they survive a writeback unchanged.
+static void captureAlarmMemo(OrganizerEntry *e, quint8 attrs,
+                             const QByteArray &recData, int textEnd)
+{
+    if (textEnd < 0 || textEnd > recData.size()) return;
+    const QByteArray trailing = recData.mid(textEnd);
+    int pos = 0;
+    if ((attrs & 0x08) == 0 && trailing.size() >= 11) {     // alarm part present
+        e->setField(QStringLiteral("siboAlarmRaw"), trailing.mid(0, 11));
+        pos = 11;
+    }
+    if ((attrs & 0x10) == 0 && trailing.size() > pos)       // memo part present
+        e->setField(QStringLiteral("siboMemoRaw"), trailing.mid(pos));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -218,15 +265,18 @@ QList<OrganizerEntry*> SiboParser::parse(const QString &filePath)
     m_errorString.clear();
     m_detectedAgendaVariant = AgendaVariant::Unknown;
     m_todoLists.clear();
+    m_dataSchema = DataSchema{};
 
     const QString lower = filePath.toLower();
     bool ok = false;
 
-
-    if (lower.endsWith(QLatin1String("data.dbf")))
-        ok = parseContacts(filePath);
-    else if (lower.endsWith(QLatin1String("agenda.dbf")))
+    // Agenda documents are .AGN (the local sync copy keeps the AGENDA.DBF name);
+    // every other Data-application database is an ordinary .DBF and is parsed
+    // generically, whatever its (user-chosen) name.
+    if (lower.endsWith(QLatin1String(".agn")) || lower.endsWith(QLatin1String("agenda.dbf")))
         ok = parseAgenda(filePath);
+    else if (lower.endsWith(QLatin1String(".dbf")))
+        ok = parseContacts(filePath);
     else {
         m_errorString = tr("Unknown SIBO file type: %1").arg(filePath);
         return {};
@@ -249,6 +299,140 @@ QString SiboParser::errorString() const { return m_errorString; }
 SiboParser::AgendaVariant SiboParser::detectedAgendaVariant() const
 {
     return m_detectedAgendaVariant;
+}
+
+QByteArray SiboParser::buildRepeatRecord(int repeatType, int interval,
+                                         const QDate &endDate, int weekdayMask,
+                                         const QDate &start, int assocType)
+{
+    repeatType &= 0x07;
+    QByteArray r;
+    r.append(static_cast<char>(repeatType));                                  // offset 0
+    r.append(static_cast<char>((qBound(1, interval, 255) - 1) & 0xFF));       // offset 1: interval-1
+    appendLe16(r, endDate.isValid() ? dateToSiboDay(endDate) : quint16(0xFFFF)); // offset 2: end day
+    r.append(static_cast<char>(assocType & 0xFF));                            // offset 4: assoc entry type
+    switch (repeatType) {
+    case 1: {   // weekly
+        int mask = weekdayMask & 0x7F;
+        if (mask == 0 && start.isValid()) mask = 1 << (start.dayOfWeek() - 1);
+        r.append(static_cast<char>(mask));                                    // offset 5: weekdays
+        r.append('\0');                                                       // offset 6: first day of week
+        appendLe32(r, 0);                                                     // offset 7: position (patched)
+        break;
+    }
+    case 2: {   // monthly by date
+        const quint32 dates = start.isValid() ? (1u << (start.day() - 1)) : 0u;
+        appendLe32(r, dates);                                                 // offset 5: dates mask
+        appendLe32(r, 0);                                                     // offset 9: position
+        break;
+    }
+    default:    // daily (0) / annual (4)
+        appendLe32(r, 0);                                                     // offset 5: position
+        break;
+    }
+    return r;
+}
+
+QByteArray SiboParser::buildAlarmPart(int minutesBefore, const QString &soundName)
+{
+    QByteArray a;
+    appendLe16(a, static_cast<quint16>(qBound(0, minutesBefore, 46079)));     // offset 0
+    QByteArray s = soundName.toLatin1();
+    if (s.size() > 8) s = s.left(8);
+    QByteArray q;
+    q.append(static_cast<char>(s.size()));
+    q.append(s);
+    while (q.size() < 9) q.append('\0');                                      // offset 2..10: 9-byte qstr
+    a.append(q);
+    return a;   // 11 bytes
+}
+
+// Agenda memo part layout (see agenda3a.fmt, "memo part"):
+//   off 0 (word): L = length of memo information (everything from off 2 on)
+//   off 2 (word): bits 0-11 = size of components A-C; bits 12-15 = 4 (plain)/12 (enc)
+//   off 4 (word): size of component D (type-9 style runs)
+//   off 6      : component A (Word type-1 data, 10 bytes)
+//   then       : component B (0 bytes unencrypted, 18 if encrypted)
+//   then       : component C (Word type-8 text)   — starts at off 16 (plain)
+//   then       : component D (Word type-9 style runs)
+namespace {
+constexpr int kMemoCompAOffset = 6;     // component A (and unencrypted C base)
+constexpr int kMemoCompASize   = 10;    // component A is always 10 bytes
+constexpr int kMemoTextOffset  = kMemoCompAOffset + kMemoCompASize;   // 16: plain C
+
+// A minimal Word type-1 record (component A): cursor 0, status window = 2 (wide),
+// everything else zero. Matches what Agenda writes for a fresh memo.
+QByteArray defaultMemoComponentA()
+{
+    QByteArray a(kMemoCompASize, '\0');
+    a[3] = 2;   // offset 3: status window = wide
+    return a;
+}
+} // namespace
+
+QString SiboParser::memoToText(const QByteArray &memoRaw, bool *encrypted)
+{
+    if (encrypted) *encrypted = false;
+    if (memoRaw.size() < kMemoTextOffset) return QString();
+
+    const quint16 word2 = readLe16(memoRaw, 2);
+    const int sizeABC = word2 & 0x0FFF;
+    const bool isEncrypted = ((word2 >> 12) & 0x0F) == 12;
+    if (isEncrypted) {
+        if (encrypted) *encrypted = true;
+        return QString();
+    }
+
+    // Component C (text) runs from offset 16 for (sizeABC - sizeof A) bytes.
+    const int textLen = sizeABC - kMemoCompASize;
+    if (textLen <= 0 || kMemoTextOffset + textLen > memoRaw.size())
+        return QString();
+    return WordReader::decodeType8(memoRaw.mid(kMemoTextOffset, textLen));
+}
+
+QByteArray SiboParser::buildMemo(const QString &text, const QByteArray &originalMemoRaw)
+{
+    if (text.isEmpty())
+        return QByteArray();   // "no memo"
+
+    // Preserve an encrypted original verbatim — we can't decode or re-encode it.
+    if (originalMemoRaw.size() >= 4 && (((readLe16(originalMemoRaw, 2) >> 12) & 0x0F) == 12))
+        return originalMemoRaw;
+
+    const QByteArray newC = WordReader::encodeType8(text);
+
+    // Component A: reuse the original's view settings if present, else defaults.
+    QByteArray compA = defaultMemoComponentA();
+    if (originalMemoRaw.size() >= kMemoTextOffset)
+        compA = originalMemoRaw.mid(kMemoCompAOffset, kMemoCompASize);
+
+    // Component D: a sequence of 6-byte style blocks. Reuse the style/emphasis
+    // shortcodes of the original's first block (so the memo keeps its look),
+    // collapsed to a single block resized to cover the new text. The blocks must
+    // cover textlen + 1 bytes (an imaginary trailing paragraph separator).
+    QByteArray firstBlockCodes(4, '\0');   // 2-byte style code + 2-byte emphasis code
+    if (originalMemoRaw.size() >= 4) {
+        const int sizeABCorig = readLe16(originalMemoRaw, 2) & 0x0FFF;
+        const int sizeDorig   = readLe16(originalMemoRaw, 4);
+        const int compDStart  = kMemoCompAOffset + sizeABCorig;
+        if (sizeDorig >= 6 && compDStart + 6 <= originalMemoRaw.size())
+            firstBlockCodes = originalMemoRaw.mid(compDStart + 2, 4);
+    }
+    QByteArray compD;
+    appendLe16(compD, static_cast<quint16>(newC.size() + 1));   // bytes covered
+    compD.append(firstBlockCodes);                              // style + emphasis shortcodes
+
+    const int sizeABC = kMemoCompASize + newC.size();           // A + (B=0) + C
+    QByteArray memo;
+    // off 0: L = (off2 word) + (off4 word) + components A..D
+    const int infoLen = 4 + sizeABC + compD.size();
+    appendLe16(memo, static_cast<quint16>(infoLen));
+    appendLe16(memo, static_cast<quint16>((4 << 12) | (sizeABC & 0x0FFF)));   // plain memo
+    appendLe16(memo, static_cast<quint16>(compD.size()));
+    memo.append(compA);
+    memo.append(newC);
+    memo.append(compD);
+    return memo;
 }
 
 bool SiboParser::parseContacts(const QString &filePath)
@@ -316,24 +500,35 @@ bool SiboParser::parseContacts(const QString &filePath)
         const int declared = schema.fieldTypes.size();
 
         QVariantList rawFields;
-        QStringList values;
+        QVariantList typedValues;   // per-field decoded value, by field type
+        QStringList values;         // string view of each field (for role mapping)
         int fp = dpos;
         for (int fi = 0; fp < dend && (declared == 0 || fi < declared); ++fi) {
             const quint8 ft = (declared == 0) ? quint8(DbfQStr) : schema.fieldTypes.at(fi);
             const int fixed = dbfFixedFieldSize(ft);
             QByteArray raw;
             QString val;
+            QVariant typed;
             if (fixed < 0) { // qstr: length byte + Latin-1 chars
                 const int l = static_cast<quint8>(data.at(fp));
                 const int total = qMin(1 + l, dend - fp);
                 raw = data.mid(fp, total);
                 val = QString::fromLatin1(data.mid(fp + 1, qMax(0, total - 1)));
+                typed = val;
                 fp += total;
             } else {
                 raw = data.mid(fp, qMin(fixed, dend - fp));
+                switch (ft) {
+                case DbfWord: typed = static_cast<int>(readLe16(data, fp)); break;
+                case DbfLong: typed = static_cast<int>(readLe32(data, fp)); break;
+                case DbfReal: typed = readLeDouble(data, fp);               break;
+                default:      typed = 0;                                    break;
+                }
+                val = typed.toString();
                 fp += fixed;
             }
             rawFields.append(raw);
+            typedValues.append(typed);
             values.append(val);
         }
 
@@ -347,6 +542,7 @@ bool SiboParser::parseContacts(const QString &filePath)
         contact->setPhone(roleValue(schema.idxPhone));
         contact->setEmail(roleValue(schema.idxEmail));
         contact->setField(QStringLiteral("siboDbfRawFields"), rawFields);
+        contact->setField(QStringLiteral("siboDataValues"), typedValues);
 
         // The table view renders summary/description, not the individual contact
         // fields, so populate them for visibility. Writeback uses the role fields,
@@ -368,6 +564,10 @@ bool SiboParser::parseContacts(const QString &filePath)
         emit progressChanged(++done, static_cast<int>(dataRecords.size()));
     }
 
+    // Expose the file's schema so the UI can render its actual columns and build
+    // a structure-adaptive editor.
+    m_dataSchema.fieldTypes = schema.fieldTypes;
+    m_dataSchema.labels = schema.labels;
     return true;
 }
 
@@ -522,8 +722,15 @@ bool SiboParser::parseAgenda(const QString &filePath)
 
     emit progressChanged(0, totalRecords);
 
+    // Repeat info (type 5) references its entry by the entry record's file offset;
+    // collect both and link them after the walk (either can come first).
+    QMap<int, OrganizerEntry*> entryByOffset;
+    QList<QByteArray> repeatRecords;
+
     int seen = 0;
     for (int pos = headerSize; pos + 2 <= fileData.size();) {
+        const int recordOffset = pos;                 // offset of the type/length word
+        const std::size_t beforeCount = m_entries.size();
         const quint16 recHeader = readLe16(fileData, pos);
         const quint8 recType = static_cast<quint8>((recHeader >> 12) & 0x0F);
         const int recLen = recHeader & 0x0FFF;
@@ -539,6 +746,13 @@ bool SiboParser::parseAgenda(const QString &filePath)
             continue;
         }
 
+        if (recType == 5 && recData.size() >= 5) {
+            repeatRecords.append(recData);            // linked to its entry below
+            ++seen;
+            emit progressChanged(seen, totalRecords);
+            continue;
+        }
+
         if (recType == 1 && recData.size() >= 10) {
             auto *appt = new AppointmentEntry();
             const quint16 day = readLe16(recData, 0);
@@ -547,7 +761,8 @@ bool SiboParser::parseAgenda(const QString &filePath)
             const quint8 entryCode = static_cast<quint8>(recData.at(5));
             const quint16 durationMin = readLe16(recData, 6);
             const quint8 style = static_cast<quint8>(recData.at(8));
-            const QString text = readQStr(recData, 9);
+            int textEnd = 9;
+            const QString text = readQStr(recData, 9, &textEnd);
 
             const QDate date = siboDayToDate(day);
             const QTime start = minutesToTime(startMin);
@@ -562,6 +777,8 @@ bool SiboParser::parseAgenda(const QString &filePath)
             appt->setField(QStringLiteral("siboStyle"), style);
             appt->setField(QStringLiteral("siboAttributes"), attrs);
             appt->setField(QStringLiteral("siboRepeating"), (attrs & 0x01) == 0);
+            appt->setField(QStringLiteral("crossedOut"), (attrs & 0x02) == 0);
+            captureAlarmMemo(appt, attrs, recData, textEnd);
             m_entries.push_back(std::unique_ptr<OrganizerEntry>(appt));
         } else if (recType == 2 && recData.size() >= 8) {
             auto *appt = new AppointmentEntry();
@@ -570,7 +787,8 @@ bool SiboParser::parseAgenda(const QString &filePath)
             const quint8 attrs = static_cast<quint8>(recData.at(4));
             const quint8 entryCode = static_cast<quint8>(recData.at(5));
             const quint8 style = static_cast<quint8>(recData.at(6));
-            const QString text = readQStr(recData, 7);
+            int textEnd = 7;
+            const QString text = readQStr(recData, 7, &textEnd);
 
             const QDate date = siboDayToDate(day);
             if (date.isValid()) {
@@ -584,6 +802,8 @@ bool SiboParser::parseAgenda(const QString &filePath)
             appt->setField(QStringLiteral("siboStyle"), style);
             appt->setField(QStringLiteral("siboAttributes"), attrs);
             appt->setField(QStringLiteral("siboRepeating"), (attrs & 0x01) == 0);
+            appt->setField(QStringLiteral("crossedOut"), (attrs & 0x02) == 0);
+            captureAlarmMemo(appt, attrs, recData, textEnd);
             m_entries.push_back(std::unique_ptr<OrganizerEntry>(appt));
         } else if (recType == 3 && recData.size() >= 11) {
             auto *ann = new AnniversaryEntry();
@@ -594,7 +814,8 @@ bool SiboParser::parseAgenda(const QString &filePath)
             const qint16 baseYear = static_cast<qint16>(readLe16(recData, 6));
             const quint8 yearFlags = static_cast<quint8>(recData.at(8));
             const quint8 style = static_cast<quint8>(recData.at(9));
-            const QString text = readQStr(recData, 10);
+            int textEnd = 10;
+            const QString text = readQStr(recData, 10, &textEnd);
 
             const QDate date = siboDayToDate(day);
             if (date.isValid()) {
@@ -610,6 +831,8 @@ bool SiboParser::parseAgenda(const QString &filePath)
             ann->setField(QStringLiteral("siboAttributes"), attrs);
             ann->setField(QStringLiteral("siboAnniversaryYearFlags"), yearFlags);
             ann->setField(QStringLiteral("siboRepeating"), (attrs & 0x01) == 0);
+            ann->setField(QStringLiteral("crossedOut"), (attrs & 0x02) == 0);
+            captureAlarmMemo(ann, attrs, recData, textEnd);
             m_entries.push_back(std::unique_ptr<OrganizerEntry>(ann));
         } else if (recType == 4 && recData.size() >= 16) {
             auto *todo = new TodoEntry();
@@ -622,7 +845,8 @@ bool SiboParser::parseAgenda(const QString &filePath)
             const quint8 todoFlags = static_cast<quint8>(recData.at(9));
             const quint32 manualOrder = readLe32(recData, 10);
             const quint8 style = static_cast<quint8>(recData.at(14));
-            const QString text = readQStr(recData, 15);
+            int textEnd = 15;
+            const QString text = readQStr(recData, 15, &textEnd);
 
             todo->setSummary(text);
             todo->setPriority(static_cast<int>(todoFlags & 0x0F) + 1);
@@ -644,22 +868,62 @@ bool SiboParser::parseAgenda(const QString &filePath)
             todo->setField(QStringLiteral("siboStyle"), style);
             todo->setField(QStringLiteral("siboAttributes"), attrs);
             todo->setField(QStringLiteral("siboRepeating"), (attrs & 0x01) == 0);
+            captureAlarmMemo(todo, attrs, recData, textEnd);
             m_entries.push_back(std::unique_ptr<OrganizerEntry>(todo));
         } else if (recType == 9 && recData.size() >= 3
                    && static_cast<quint8>(recData.at(0)) == 0xFF) {
             // To-do list definition: offset 0 = 0xFF, offset 1 = internal code,
-            // offset 2 = cstr list name.
+            // offset 2 = cstr list name. The default list often has an empty name,
+            // so keep it with a fallback label rather than dropping it (otherwise
+            // there would be no list to assign to-dos to).
             const quint8 code = static_cast<quint8>(recData.at(1));
             int nameEnd = 2;
             while (nameEnd < recData.size() && recData.at(nameEnd) != '\0') ++nameEnd;
-            const QString name = QString::fromLatin1(recData.mid(2, nameEnd - 2)).trimmed();
-            if (!name.isEmpty())
-                m_todoLists.insert(code, name);
+            QString name = QString::fromLatin1(recData.mid(2, nameEnd - 2)).trimmed();
+            if (name.isEmpty())
+                name = tr("To-do list %1").arg(code);
+            m_todoLists.insert(code, name);
         }
+
+        // If this record created an entry (types 1-4), remember its file offset so
+        // a type-5 repeat record can be linked to it.
+        if (m_entries.size() > beforeCount)
+            entryByOffset.insert(recordOffset, m_entries.back().get());
 
         ++seen;
         emit progressChanged(seen, totalRecords);
     }
+
+    // Link repeat (type 5) records to their entries and decode the rule. The raw
+    // record is kept on the entry so it round-trips losslessly on writeback.
+    int linkedRepeats = 0;
+    for (const QByteArray &raw : repeatRecords) {
+        const quint8 repeatByte = static_cast<quint8>(raw.at(0));
+        const int posOff = repeatPosFieldOffset(repeatByte);
+        if (posOff < 0 || posOff + 4 > raw.size()) continue;
+        const int assocOffset = static_cast<int>(readLe32(raw, posOff));
+        OrganizerEntry *entry = entryByOffset.value(assocOffset, nullptr);
+        if (!entry) continue;
+
+        entry->setField(QStringLiteral("siboRepeatRaw"), raw);
+        entry->setField(QStringLiteral("repeatType"), static_cast<int>(repeatByte & 0x07));
+        entry->setField(QStringLiteral("repeatNextOnly"), (repeatByte & 0x08) != 0);
+        entry->setField(QStringLiteral("repeatInterval"),
+                        static_cast<int>(static_cast<quint8>(raw.at(1))) + 1);
+        const quint16 endDay = readLe16(raw, 2);
+        if (endDay != 0xFFFF) {
+            const QDate endDate = siboDayToDate(endDay);
+            if (endDate.isValid())
+                entry->setField(QStringLiteral("repeatEndDate"), endDate);
+        }
+        if ((repeatByte & 0x07) == 1 && raw.size() >= 7)     // weekly: weekday mask
+            entry->setField(QStringLiteral("repeatWeekdays"),
+                            static_cast<int>(static_cast<quint8>(raw.at(5))));
+        ++linkedRepeats;
+    }
+    if (!repeatRecords.isEmpty())
+        qWarning().noquote() << "[SiboParser] repeat records:" << repeatRecords.size()
+                             << "linked to entries:" << linkedRepeats;
 
     // Resolve each to-do's list name now that all type-9 definitions are read
     // (they can appear after the to-do records in the file).
@@ -744,17 +1008,43 @@ bool SiboParser::writeContacts(const QString &filePath,
         return QString();
     };
 
+    // Encode one field's value by its DBF type into the record bytes.
+    auto appendField = [](QByteArray &rec, quint8 ft, const QVariant &v) {
+        switch (ft) {
+        case DbfWord: appendLe16(rec, static_cast<quint16>(v.toInt())); break;
+        case DbfLong: appendLe32(rec, static_cast<quint32>(v.toInt())); break;
+        case DbfReal: {
+            const double d = v.toDouble();
+            quint64 bits;
+            std::memcpy(&bits, &d, sizeof(bits));
+            appendLe16(rec, static_cast<quint16>(bits & 0xFFFF));
+            appendLe16(rec, static_cast<quint16>((bits >> 16) & 0xFFFF));
+            appendLe16(rec, static_cast<quint16>((bits >> 32) & 0xFFFF));
+            appendLe16(rec, static_cast<quint16>((bits >> 48) & 0xFFFF));
+            break;
+        }
+        default:      rec.append(writeQStr(v.toString())); break;   // qstr
+        }
+    };
+
     for (OrganizerEntry *entry : contacts) {
         if (!entry || entry->type() != OrganizerEntry::Type::Contact) continue;
 
         const QVariantList raw = entry->field(QStringLiteral("siboDbfRawFields")).toList();
+        // Per-field edited values (schema-adaptive editing). When present these
+        // are authoritative; otherwise we fall back to the legacy role fields for
+        // entries persisted before per-field editing existed, then to the raw
+        // original bytes so unmodelled columns survive untouched.
+        const QVariantList vals = entry->field(QStringLiteral("siboDataValues")).toList();
 
         QByteArray rec;
         for (int fi = 0; fi < fieldCount; ++fi) {
             const quint8 ft = schema.fieldTypes.at(fi);
             const int fixed = dbfFixedFieldSize(ft);
-            if (ft == DbfQStr && isRole(fi)) {
-                rec.append(writeQStr(roleString(entry, fi)));  // edited field
+            if (fi < vals.size() && vals.at(fi).isValid()) {
+                appendField(rec, ft, vals.at(fi));             // edited / decoded value
+            } else if (ft == DbfQStr && isRole(fi)) {
+                rec.append(writeQStr(roleString(entry, fi)));  // legacy role override
             } else if (fi < raw.size()) {
                 rec.append(raw.at(fi).toByteArray());          // preserve original
             } else if (fixed < 0) {
@@ -900,6 +1190,13 @@ bool SiboParser::writeAgenda(const QString &filePath,
             appendRecord(out, 1, rec);
         }
     } else {
+        // (offset-in-output, raw type-5 data) for repeating entries, emitted after
+        // all entries so the positions reference stable offsets.
+        QList<QPair<int, QByteArray>> repeatToEmit;
+        auto registerRepeat = [&](int off, const QByteArray &raw) {
+            if (!raw.isEmpty()) repeatToEmit.append(qMakePair(off, raw));
+        };
+
         for (OrganizerEntry *entry : appointments) {
             if (!entry) continue;
             QByteArray rec;
@@ -910,9 +1207,18 @@ bool SiboParser::writeAgenda(const QString &filePath,
 
             const quint16 day = dateToSiboDay(entry->startDateTime().date());
             // attrs bits: 0=single, 1=pending, 2=show in year view, 3=no alarm
-            // part, 4=no memo part. 0x1F = a single, pending entry with neither
-            // an alarm nor a memo part following.
-            const quint8 attrs = 0x1F;
+            // part, 4=no memo part. 0x1F = a single, pending entry with neither an
+            // alarm nor a memo part following. Bit 0 is cleared for a repeating
+            // entry (a separate type-5 record carries the recurrence).
+            const QByteArray repeatRaw = entry->field(QStringLiteral("siboRepeatRaw")).toByteArray();
+            const QByteArray alarmRaw  = entry->field(QStringLiteral("siboAlarmRaw")).toByteArray();
+            const QByteArray memoRaw   = entry->field(QStringLiteral("siboMemoRaw")).toByteArray();
+            quint8 attrs = 0x1F;
+            if (!repeatRaw.isEmpty()) attrs &= static_cast<quint8>(~0x01); // repeating
+            if (entry->field(QStringLiteral("crossedOut")).toBool())
+                attrs &= static_cast<quint8>(~0x02);                       // crossed out
+            if (!alarmRaw.isEmpty())  attrs &= static_cast<quint8>(~0x08); // alarm part follows
+            if (!memoRaw.isEmpty())   attrs &= static_cast<quint8>(~0x10); // memo part follows
             const quint8 entryCode = static_cast<quint8>(entry->field(QStringLiteral("siboEntryCode")).toUInt() & 0xFF);
             const quint8 style = static_cast<quint8>(entry->field(QStringLiteral("siboStyle")).toUInt() & 0xFF);
 
@@ -925,7 +1231,11 @@ bool SiboParser::writeAgenda(const QString &filePath,
                 rec.append('\0');
                 rec.append(static_cast<char>(style));
                 rec.append(writeQStr(entry->summary()));
+                rec.append(alarmRaw);
+                rec.append(memoRaw);
+                const int off = out.size();
                 appendRecord(out, 3, rec);
+                registerRepeat(off, repeatRaw);
                 continue;
             }
 
@@ -936,7 +1246,11 @@ bool SiboParser::writeAgenda(const QString &filePath,
                 rec.append(static_cast<char>(entryCode));
                 rec.append(static_cast<char>(style));
                 rec.append(writeQStr(entry->summary()));
+                rec.append(alarmRaw);
+                rec.append(memoRaw);
+                const int off = out.size();
                 appendRecord(out, 2, rec);
+                registerRepeat(off, repeatRaw);
             } else {
                 const QDateTime start = entry->startDateTime();
                 const QDateTime end = entry->endDateTime().isValid()
@@ -952,7 +1266,11 @@ bool SiboParser::writeAgenda(const QString &filePath,
                 appendLe16(rec, static_cast<quint16>(duration));
                 rec.append(static_cast<char>(style));
                 rec.append(writeQStr(entry->summary()));
+                rec.append(alarmRaw);
+                rec.append(memoRaw);
+                const int off = out.size();
                 appendRecord(out, 1, rec);
+                registerRepeat(off, repeatRaw);
             }
         }
 
@@ -965,9 +1283,15 @@ bool SiboParser::writeAgenda(const QString &filePath,
             // only when the item is crossed out (completed). The old code used
             // 0x1D, which left bit 1 clear and made every to-do read back as
             // completed.
+            const QByteArray repeatRaw = entry->field(QStringLiteral("siboRepeatRaw")).toByteArray();
+            const QByteArray alarmRaw  = entry->field(QStringLiteral("siboAlarmRaw")).toByteArray();
+            const QByteArray memoRaw   = entry->field(QStringLiteral("siboMemoRaw")).toByteArray();
             quint8 attrs = 0x1F;
             if (todo && todo->isCompleted())
                 attrs &= static_cast<quint8>(~0x02);
+            if (!repeatRaw.isEmpty()) attrs &= static_cast<quint8>(~0x01); // repeating
+            if (!alarmRaw.isEmpty())  attrs &= static_cast<quint8>(~0x08); // alarm part follows
+            if (!memoRaw.isEmpty())   attrs &= static_cast<quint8>(~0x10); // memo part follows
             // Keep the to-do in its original list when we know it (preserved
             // from the device), so multiple to-do lists survive a round-trip;
             // fall back to the template's first list for new items.
@@ -999,7 +1323,22 @@ bool SiboParser::writeAgenda(const QString &filePath,
             manualOrder += 100;
             rec.append('\0');                              // offset 14: text style
             rec.append(writeQStr(entry->summary()));       // offset 15: text
+            rec.append(alarmRaw);
+            rec.append(memoRaw);
+            const int off = out.size();
             appendRecord(out, 4, rec);
+            registerRepeat(off, repeatRaw);
+        }
+
+        // Emit the repeat (type-5) records, patching each "position of associated
+        // entry" to the offset where we wrote that entry.
+        for (const auto &pr : repeatToEmit) {
+            QByteArray raw = pr.second;
+            const int posOff = repeatPosFieldOffset(static_cast<quint8>(raw.at(0)));
+            if (posOff >= 0 && posOff + 4 <= raw.size())
+                qToLittleEndian<quint32>(static_cast<quint32>(pr.first),
+                                         reinterpret_cast<uchar*>(raw.data() + posOff));
+            appendRecord(out, 5, raw);
         }
     }
 

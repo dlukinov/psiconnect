@@ -3,6 +3,7 @@
 #include "core/PlpConnection.h"
 #include "core/OpenFileGuard.h"
 #include "core/PdaProfile.h"
+#include "EventEditorDialog.h"
 #include "organizer/OrganizerModel.h"
 #include "organizer/OrganizerEntry.h"
 #include "organizer/SiboParser.h"
@@ -20,8 +21,18 @@
 #include <QCalendarWidget>
 #include <QComboBox>
 #include <QFileDialog>
+#include <QFormLayout>
 #include <QHBoxLayout>
+#include <QItemSelectionModel>
 #include <QLabel>
+#include <QLineEdit>
+#include <QDoubleSpinBox>
+#include <QEvent>
+#include <QPlainTextEdit>
+#include <QScrollArea>
+#include <QSpinBox>
+#include <QSplitter>
+#include <functional>
 #include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
@@ -32,6 +43,57 @@
 #include <QHeaderView>
 #include <QMap>
 #include <QSet>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+
+// Base file name of a Psion (backslash-separated) remote path, e.g.
+// "M:\\DAT\\ADDRESS.DBF" -> "ADDRESS.DBF". Used to name the local sync copy.
+static QString siboRemoteBaseName(const QString &remotePath)
+{
+    const int slash = remotePath.lastIndexOf(QLatin1Char('\\'));
+    return slash >= 0 ? remotePath.mid(slash + 1) : remotePath;
+}
+
+// Serialize a Data-file field schema (column labels + DBF types) to JSON so it
+// can be remembered per file and the contacts table rendered offline.
+static QString serializeSchema(const QStringList &labels, const QVector<quint8> &types)
+{
+    QJsonArray la, ta;
+    for (const QString &l : labels) la.append(l);
+    for (quint8 t : types) ta.append(static_cast<int>(t));
+    return QString::fromUtf8(
+        QJsonDocument(QJsonObject{{QStringLiteral("l"), la}, {QStringLiteral("t"), ta}})
+            .toJson(QJsonDocument::Compact));
+}
+
+static void deserializeSchema(const QString &json, QStringList &labels, QVector<quint8> &types)
+{
+    const QJsonObject o = QJsonDocument::fromJson(json.toUtf8()).object();
+    for (const QJsonValue &v : o.value(QStringLiteral("l")).toArray()) labels << v.toString();
+    for (const QJsonValue &v : o.value(QStringLiteral("t")).toArray())
+        types << static_cast<quint8>(v.toInt());
+}
+
+// The agenda's to-do lists (internal code -> name) are only discovered during a
+// sync, so persist them to make the list control available immediately on the
+// next connect (before syncing) and offline.
+static QString serializeTodoLists(const QMap<quint8, QString> &lists)
+{
+    QJsonObject o;
+    for (auto it = lists.constBegin(); it != lists.constEnd(); ++it)
+        o.insert(QString::number(it.key()), it.value());
+    return QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact));
+}
+
+static QMap<quint8, QString> deserializeTodoLists(const QString &json)
+{
+    QMap<quint8, QString> lists;
+    const QJsonObject o = QJsonDocument::fromJson(json.toUtf8()).object();
+    for (auto it = o.constBegin(); it != o.constEnd(); ++it)
+        lists.insert(static_cast<quint8>(it.key().toUInt()), it.value().toString());
+    return lists;
+}
 
 static OrganizerEntry *cloneOrganizerEntry(const OrganizerEntry *src)
 {
@@ -106,36 +168,60 @@ static QString entryIdentityKey(const OrganizerEntry *e)
     }
 }
 
+// Fingerprint of the *user-meaningful* content of an entry — what the user can
+// change in either the app or on the device. It deliberately lists explicit
+// fields (style, recurrence, alarm, memo, contact fields, …) rather than hashing
+// the whole field map: that keeps it stable across a round-trip (ignoring derived
+// metadata like entry codes / manual order / raw record bytes / repeat position)
+// while still detecting real edits — including style-only changes made on the
+// device. Used as the base/compare key for the 3-way sync merge.
 static QString entryPayloadFingerprint(const OrganizerEntry *e)
 {
     if (!e) return QStringLiteral("null");
+    auto f = [&](const char *k) { return e->field(QLatin1String(k)); };
+    // Treat a present-but-empty field the same as an absent one: an in-app entry
+    // carries empty-string repeat fields while the same entry parsed back from the
+    // device simply lacks them. Without this they'd fingerprint differently and a
+    // clean round-trip would look like an edit.
+    auto repType = [&]() {
+        const QString s = f("repeatType").toString();
+        return s.isEmpty() ? -1 : s.toInt();
+    };
 
-    QStringList parts;
-    parts << OrganizerEntry::typeToString(e->type())
-          << normalizedText(e->summary())
-          << normalizedText(e->description())
-          << canonicalDateTime(e->startDateTime())
-          << canonicalDateTime(e->endDateTime());
+    QStringList p;
+    p << OrganizerEntry::typeToString(e->type())
+      << normalizedText(e->summary())
+      << normalizedText(e->description())
+      << canonicalDateTime(e->startDateTime())
+      << canonicalDateTime(e->endDateTime())
+      << QStringLiteral("allday=%1").arg(f("allDay").toBool())
+      << QStringLiteral("style=%1").arg(f("siboStyle").toInt())
+      << QStringLiteral("crossed=%1").arg(f("crossedOut").toBool())
+      << QStringLiteral("done=%1").arg(f("completed").toBool())
+      << QStringLiteral("prio=%1").arg(f("priority").toInt())
+      << QStringLiteral("list=%1").arg(f("siboTodoListCode").toInt())
+      << QStringLiteral("year=%1").arg(f("baseYear").toInt())
+      << QStringLiteral("rep=%1/%2/%3/%4")
+             .arg(repType())
+             .arg(f("repeatInterval").toInt())
+             .arg(f("repeatEndDate").toDate().toString(Qt::ISODate))
+             .arg(f("repeatWeekdays").toInt())
+      << QStringLiteral("alarm=") + QString::fromLatin1(f("siboAlarmRaw").toByteArray().toHex())
+      << QStringLiteral("memo=") + QString::fromLatin1(f("siboMemoRaw").toByteArray().toHex())
+      // contact fields
+      << normalizedText(f("lastName").toString())
+      << normalizedText(f("firstName").toString())
+      << normalizedText(f("phone").toString())
+      << normalizedText(f("email").toString());
 
-    const QVariantMap fields = e->fields();
-    for (auto it = fields.constBegin(); it != fields.constEnd(); ++it) {
-        // Skip internal SIBO/DBF format metadata (entry codes, styles, attribute
-        // bytes, raw record bytes, etc.). These are regenerated on every
-        // round-trip and would otherwise make an unchanged entry look modified.
-        if (it.key().startsWith(QLatin1String("sibo"), Qt::CaseInsensitive))
-            continue;
-
-        QString value;
-        const QVariant v = it.value();
-        if (v.type() == QVariant::DateTime) {
-            value = canonicalDateTime(v.toDateTime());
-        } else {
-            value = v.toString();
-        }
-        parts << (it.key() + QLatin1Char('=') + value);
-    }
-
-    return parts.join(QStringLiteral("|"));
+    // Schema-adaptive Data-file fields: fold every decoded column value in, so an
+    // edit to any field (not just the recognised contact roles) is detected by the
+    // 3-way merge.
+    const QVariantList dataValues = f("siboDataValues").toList();
+    for (const QVariant &v : dataValues)
+        p << (v.type() == QVariant::Double ? QString::number(v.toDouble(), 'g', 15)
+                                           : v.toString());
+    return p.join(QStringLiteral("|"));
 }
 
 static QString entryToText(const OrganizerEntry *e)
@@ -212,11 +298,17 @@ static QList<OrganizerEntry*> cloneEntries(const QList<OrganizerEntry*> &src)
     return out;
 }
 
+// 3-way merge. `lastPushed` maps identity key -> content fingerprint of the
+// entry we pushed at the previous sync (the common base). By comparing each
+// side's current fingerprint against that base we can tell which side actually
+// changed and let it win automatically — including a style-only edit made on the
+// device, which the old app-authoritative merge silently discarded. Only when
+// *both* sides changed an entry since the base do we ask the user.
 static bool mergeEntryLists(QWidget *parent,
                             const QString &groupName,
                             const QList<OrganizerEntry*> &localEntries,
                             const QList<OrganizerEntry*> &deviceEntries,
-                            const QSet<QString> &lastPushedKeys,
+                            const QHash<QString, QString> &lastPushed,
                             QList<OrganizerEntry*> *mergedOut,
                             MergeStats *statsOut)
 {
@@ -242,27 +334,46 @@ static bool mergeEntryLists(QWidget *parent,
     for (const QString &key : allKeys) {
         QList<OrganizerEntry*> localGroup = localByKey.value(key);
         QList<OrganizerEntry*> deviceGroup = deviceByKey.value(key);
+        const bool pushedBefore = lastPushed.contains(key);
+        const QString base = lastPushed.value(key);
+        // A real base lets us tell which side changed. An empty base means we
+        // pushed this entry before the fingerprint mechanism existed (migrated
+        // db) — we have no recorded content to diff against. In that case the
+        // app's stored copy *is* our last-known state, so treat the app as
+        // unchanged and let any device difference apply, rather than forcing a
+        // spurious conflict on the first sync after upgrading.
+        const bool haveBase = pushedBefore && !base.isEmpty();
 
         const int pairCount = qMin(localGroup.size(), deviceGroup.size());
         for (int i = 0; i < pairCount; ++i) {
             OrganizerEntry *local = localGroup.at(i);
             OrganizerEntry *device = deviceGroup.at(i);
+            const QString localFp = entryPayloadFingerprint(local);
+            const QString deviceFp = entryPayloadFingerprint(device);
 
-            if (entryPayloadFingerprint(local) == entryPayloadFingerprint(device)) {
+            if (localFp == deviceFp) {       // both sides agree, nothing to do
                 mergedOut->append(local);
                 continue;
             }
 
-            // Same identity, different content. If we pushed this entry last
-            // sync, the device copy is our old version and the local copy carries
-            // the user's edit — the app wins silently, no conflict prompt. Only a
-            // genuinely independent same-key entry (never pushed) is a conflict.
-            if (lastPushedKeys.contains(key)) {
+            // Did each side diverge from the base we last pushed? With no usable
+            // base, take the app's stored copy as the base: the app is "unchanged"
+            // and the device side carries the edit.
+            const bool appChanged = haveBase ? (localFp != base) : false;
+            const bool devChanged = haveBase ? (deviceFp != base) : true;
+
+            if (devChanged && !appChanged) {     // only the device edited -> device wins
+                statsOut->chosenDevice++;
+                mergedOut->append(device);
+                continue;
+            }
+            if (appChanged && !devChanged) {     // only the app edited -> app wins
                 statsOut->chosenLocal++;
                 mergedOut->append(local);
                 continue;
             }
 
+            // Both sides changed the same entry since the base -> ask the user.
             statsOut->conflictCount++;
             const ConflictChoice choice = askConflictChoice(parent, groupName, local, device);
             if (choice == ConflictChoice::Cancel) {
@@ -286,7 +397,7 @@ static bool mergeEntryLists(QWidget *parent,
             // its date/summary changes the identity key, so it no longer pairs
             // with the device copy). Drop it so the edit updates in place instead
             // of re-importing the old record as a duplicate.
-            if (lastPushedKeys.contains(key))
+            if (pushedBefore)
                 continue;
             mergedOut->append(device);
         }
@@ -329,6 +440,21 @@ void OrganizerWidget::setupUi()
     auto *contactsPage = new QWidget(this);
     auto *contactsLayout = new QVBoxLayout(contactsPage);
     contactsLayout->setContentsMargins(0, 0, 0, 0);
+
+    // Picker for which Data-app database (\DAT\*.DBF) backs the Contacts view —
+    // there is no dedicated Contacts app on the Series 3, so any Data file can
+    // serve. Populated from the device on connect; the choice is remembered.
+    auto *dataFileRow = new QHBoxLayout;
+    dataFileRow->addWidget(new QLabel(tr("Data file:"), contactsPage));
+    m_dataFileCombo = new QComboBox(contactsPage);
+    m_dataFileCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    m_dataFileCombo->setEnabled(false);
+    dataFileRow->addWidget(m_dataFileCombo, 1);
+    dataFileRow->addStretch();
+    contactsLayout->addLayout(dataFileRow);
+    connect(m_dataFileCombo, QOverload<int>::of(&QComboBox::activated),
+            this, &OrganizerWidget::onDataFileChanged);
+
     auto *contactsToolbar = new QHBoxLayout;
     auto *contactsAddBtn = new QPushButton(tr("Add"), contactsPage);
     auto *contactsDeleteBtn = new QPushButton(tr("Delete"), contactsPage);
@@ -342,12 +468,52 @@ void OrganizerWidget::setupUi()
     m_contactsView->setModel(m_contactsModel);
     m_contactsView->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     m_contactsView->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_contactsView->setEditTriggers(QAbstractItemView::DoubleClicked
-                                    | QAbstractItemView::EditKeyPressed
-                                    | QAbstractItemView::SelectedClicked);
+    m_contactsView->setSelectionMode(QAbstractItemView::SingleSelection);
+    // The list is for selection only; editing happens in the detail panel below.
+    m_contactsView->setEditTriggers(QAbstractItemView::NoEditTriggers);
     contactsLayout->addLayout(contactsToolbar);
-    contactsLayout->addWidget(m_contactsView, 1);
+
+    // Split master/detail like the Psion Data app: the record list on top, the
+    // selected record's fields stacked (label : value) below.
+    auto *contactsSplit = new QSplitter(Qt::Vertical, contactsPage);
+    contactsSplit->addWidget(m_contactsView);
+
+    auto *detailScroll = new QScrollArea(contactsPage);
+    detailScroll->setWidgetResizable(true);
+    auto *detailContent = new QWidget(detailScroll);
+    // Keep the field rows packed at the top with constant spacing: the form holds
+    // the fields and a trailing stretch absorbs any extra height (otherwise the
+    // form would distribute the rows evenly as the panel grows).
+    auto *detailOuter = new QVBoxLayout(detailContent);
+    m_contactDetailForm = new QFormLayout;
+    m_contactDetailForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    detailOuter->addLayout(m_contactDetailForm);
+    detailOuter->addStretch(1);
+    detailScroll->setWidget(detailContent);
+    contactsSplit->addWidget(detailScroll);
+    contactsSplit->setStretchFactor(0, 3);   // list gets most of the space
+    contactsSplit->setStretchFactor(1, 2);
+    contactsLayout->addWidget(contactsSplit, 1);
     m_tabs->addTab(contactsPage, tr("Contacts"));
+
+    // Keep the detail panel in sync with the selected record and with edits.
+    connect(m_contactsView->selectionModel(), &QItemSelectionModel::currentRowChanged,
+            this, [this](const QModelIndex &cur, const QModelIndex &) {
+                updateContactDetail(cur.row());
+            });
+    connect(m_contactsModel, &QAbstractItemModel::dataChanged, this,
+            [this](const QModelIndex &tl, const QModelIndex &, const QVector<int> &) {
+                // Skip while a detail editor is committing — it already holds the
+                // value, and rebuilding would steal focus mid-edit.
+                if (!m_suppressDetailRebuild && tl.row() == m_contactsView->currentIndex().row())
+                    updateContactDetail(tl.row());
+            });
+    connect(m_contactsModel, &QAbstractItemModel::modelReset, this, [this]() {
+        // After a reload, show the first record so the detail panel isn't blank.
+        if (m_contactsModel->rowCount() > 0 && !m_contactsView->currentIndex().isValid())
+            m_contactsView->selectRow(0);
+        updateContactDetail(m_contactsView->currentIndex().row());
+    });
 
     auto *appointmentsPage = new QWidget(this);
     auto *appointmentsLayout = new QVBoxLayout(appointmentsPage);
@@ -365,9 +531,7 @@ void OrganizerWidget::setupUi()
     m_appointmentsView->setModel(m_appointmentsModel);
     m_appointmentsView->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     m_appointmentsView->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_appointmentsView->setEditTriggers(QAbstractItemView::DoubleClicked
-                                        | QAbstractItemView::EditKeyPressed
-                                        | QAbstractItemView::SelectedClicked);
+    m_appointmentsView->setEditTriggers(QAbstractItemView::NoEditTriggers); // double-click opens the editor
     appointmentsLayout->addLayout(appointmentsToolbar);
     appointmentsLayout->addWidget(m_appointmentsView, 1);
     m_tabs->addTab(appointmentsPage, tr("Appointments"));
@@ -388,9 +552,7 @@ void OrganizerWidget::setupUi()
     m_todosView->setModel(m_todosModel);
     m_todosView->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     m_todosView->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_todosView->setEditTriggers(QAbstractItemView::DoubleClicked
-                                 | QAbstractItemView::EditKeyPressed
-                                 | QAbstractItemView::SelectedClicked);
+    m_todosView->setEditTriggers(QAbstractItemView::NoEditTriggers); // double-click opens the editor
     todosLayout->addLayout(todosToolbar);
     todosLayout->addWidget(m_todosView, 1);
     m_tabs->addTab(todosPage, tr("To-Do"));
@@ -419,9 +581,7 @@ void OrganizerWidget::setupUi()
     m_calendarDayView->setModel(m_calendarDayModel);
     m_calendarDayView->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     m_calendarDayView->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_calendarDayView->setEditTriggers(QAbstractItemView::DoubleClicked
-                                       | QAbstractItemView::EditKeyPressed
-                                       | QAbstractItemView::SelectedClicked);
+    m_calendarDayView->setEditTriggers(QAbstractItemView::NoEditTriggers); // double-click opens the editor
     calendarLayout->addLayout(calendarToolbar);
     calendarLayout->addWidget(m_calendarWidget);
     calendarLayout->addWidget(m_calendarDayView, 1);
@@ -491,6 +651,14 @@ void OrganizerWidget::setupUi()
     connect(m_calendarWidget, &QCalendarWidget::selectionChanged,
             this, &OrganizerWidget::onCalendarDateChanged);
 
+    // Double-clicking an event/to-do opens the full editor dialog.
+    connect(m_appointmentsView, &QTableView::doubleClicked, this,
+            [this](const QModelIndex &i) { editEntry(m_appointmentsModel->entryAt(i.row())); });
+    connect(m_todosView, &QTableView::doubleClicked, this,
+            [this](const QModelIndex &i) { editEntry(m_todosModel->entryAt(i.row())); });
+    connect(m_calendarDayView, &QTableView::doubleClicked, this,
+            [this](const QModelIndex &i) { editEntry(m_calendarDayModel->entryAt(i.row())); });
+
     // Any local change marks the calendar dirty and persists to the profile's db.
     auto onChange = [this]() {
         m_calendarDirty = true;
@@ -512,13 +680,29 @@ void OrganizerWidget::loadFromStore()
     if (!profile || profile->vaultPath().isEmpty()) return;
 
     const QString dbPath = QDir(profile->vaultPath()).filePath(QStringLiteral("organizer.db"));
-    if (!m_store.open(dbPath)) {
+    // Open once and reuse; reopening on every reload (e.g. on a Data-file switch)
+    // is wasteful and risks a failed reopen aborting the reload before the schema
+    // is refreshed. Only (re)open when closed or pointed at a different profile db.
+    if (m_store.databasePath() != dbPath && !m_store.open(dbPath)) {
         qWarning() << "OrganizerWidget: could not open store" << dbPath << ":" << m_store.errorString();
         return;
     }
 
+    // Contacts are scoped to the selected Data file. Restore the saved choice if
+    // we don't already have one (the device combo refines this on connect).
+    if (m_selectedDataFile.isEmpty())
+        m_selectedDataFile = m_store.setting(QStringLiteral("selected_data_file"));
+
+    // Restore the agenda's to-do lists so the editor's List control is available
+    // before the first sync of this session.
+    if (m_todoListNames.isEmpty()) {
+        const QString lists = m_store.setting(QStringLiteral("todo_lists"));
+        if (!lists.isEmpty())
+            m_todoListNames = deserializeTodoLists(lists);
+    }
+
     QList<OrganizerEntry*> contacts, appointments, todos;
-    for (OrganizerEntry *e : m_store.loadEntries()) {
+    for (OrganizerEntry *e : m_store.loadEntries(m_selectedDataFile)) {
         if (!e) continue;
         switch (e->type()) {
         case OrganizerEntry::Type::Contact:     contacts.append(e);     break;
@@ -536,7 +720,23 @@ void OrganizerWidget::loadFromStore()
     for (OrganizerEntry *t : todos) m_calendarEntries.append(t);
     refreshCalendarDayView();
 
-    m_lastPushedKeys = m_store.loadSyncKeys();
+    m_lastPushed = m_store.loadSyncBase(m_selectedDataFile);
+    loadContactsSchema();   // render the contacts table with this file's columns
+}
+
+void OrganizerWidget::editEntry(OrganizerEntry *entry)
+{
+    if (!entry || entry->type() == OrganizerEntry::Type::Contact) return;
+
+    EventEditorDialog dlg(entry, m_todoListNames, this);
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    // The entry was edited in place; refresh the views, recompute the calendar
+    // (dates/recurrence may have changed) and persist.
+    m_appointmentsModel->refresh();
+    m_todosModel->refresh();
+    refreshCalendarDayView();
+    saveToStore();
 }
 
 void OrganizerWidget::saveToStore()
@@ -545,15 +745,17 @@ void OrganizerWidget::saveToStore()
     QList<OrganizerEntry*> all = m_contactsModel->entries();
     all += m_appointmentsModel->entries();
     all += m_todosModel->entries();
-    if (!m_store.saveEntries(all))
+    if (!m_store.saveEntries(all, m_selectedDataFile))
         qWarning() << "OrganizerWidget: save failed:" << m_store.errorString();
-    m_store.saveSyncKeys(m_lastPushedKeys);
+    m_store.saveSyncBase(m_lastPushed, m_selectedDataFile);
 }
 
 void OrganizerWidget::onDeviceConnected()
 {
     m_syncBtn->setEnabled(true);
-    loadFromStore();   // show this device's locally-stored data immediately
+    loadFromStore();           // show this device's locally-stored data immediately
+    populateDataFileCombo();   // list \DAT\*.DBF on the device and restore the choice
+    refreshSelectedDataFileFromDevice();   // ensure the selected file's columns are current
     auto *profile = m_connectionManager ? m_connectionManager->activeProfile() : nullptr;
     m_statusLabel->setText(profile
         ? tr("Connected to %1. Press 'Sync' to synchronize organizer data.").arg(profile->name())
@@ -572,7 +774,11 @@ void OrganizerWidget::onDeviceDisconnected()
     m_calendarEntries.clear();
     m_calendarDirty = false;
     m_lastSiboAgendaKind = SiboAgendaKind::Unknown;
-    m_lastPushedKeys.clear();
+    m_lastPushed.clear();
+    m_todoListNames.clear();   // reloaded per-profile from the store on next connect
+    m_dataFileCombo->clear();
+    m_dataFileCombo->setEnabled(false);
+    m_selectedDataFile.clear();
     m_statusLabel->setText(tr("Not connected."));
 }
 
@@ -606,8 +812,9 @@ void OrganizerWidget::onSyncOrganizer()
 
     QStringList relevantFiles;
     if (isSibo) {
-        relevantFiles << siboAgendaRemote
-                      << QStringLiteral("M:\\DAT\\DATA.DBF");
+        relevantFiles << siboAgendaRemote;
+        if (!m_selectedDataFile.isEmpty())
+            relevantFiles << m_selectedDataFile;
     } else {
         relevantFiles << QStringLiteral("C:\\System\\Data\\Calendar")
                       << QStringLiteral("C:\\System\\Data\\Contacts.cdb");
@@ -634,12 +841,13 @@ void OrganizerWidget::onSyncOrganizer()
     QList<QPair<QString, QString>> filesToSync;
     if (isSibo) {
         // The local temp file keeps the AGENDA.DBF name so SiboParser's
-        // filename-based dispatch routes it to the agenda parser; only the
-        // remote source path differs per device.
-        filesToSync = {
-            { QStringLiteral("M:\\DAT\\DATA.DBF"), tmpDir + QLatin1String("/DATA.DBF")   },
-            { siboAgendaRemote,                    tmpDir + QLatin1String("/AGENDA.DBF") },
-        };
+        // filename-based dispatch routes it to the agenda parser; the contacts
+        // copy keeps the selected Data file's own name (any .DBF parses as Data).
+        // The contacts entry is omitted when no Data file is selected/available.
+        if (!m_selectedDataFile.isEmpty())
+            filesToSync.append({ m_selectedDataFile,
+                                 tmpDir + QLatin1Char('/') + siboRemoteBaseName(m_selectedDataFile) });
+        filesToSync.append({ siboAgendaRemote, tmpDir + QLatin1String("/AGENDA.DBF") });
     } else {
         filesToSync = {
             { QStringLiteral("C:\\System\\Data\\Contacts.cdb"), tmpDir + QLatin1String("/Contacts.cdb") },
@@ -650,6 +858,7 @@ void OrganizerWidget::onSyncOrganizer()
     QList<OrganizerEntry*> deviceContacts;
     QList<OrganizerEntry*> deviceAppointments;
     QList<OrganizerEntry*> deviceTodos;
+    SiboParser::DataSchema deviceDataSchema;   // schema of the contacts Data file
 
     for (int i = 0; i < filesToSync.size(); ++i) {
         const QString remote = filesToSync.at(i).first;
@@ -739,6 +948,13 @@ void OrganizerWidget::onSyncOrganizer()
                 default:
                     break;
                 }
+                if (!parser.todoLists().isEmpty()) {
+                    m_todoListNames = parser.todoLists();
+                    m_store.setSetting(QStringLiteral("todo_lists"),
+                                       serializeTodoLists(m_todoListNames));
+                }
+            } else if (!parser.dataSchema().isEmpty()) {
+                deviceDataSchema = parser.dataSchema();   // the contacts Data file's columns
             }
 
             for (OrganizerEntry *parsed : entries) {
@@ -795,21 +1011,21 @@ void OrganizerWidget::onSyncOrganizer()
                          tr("contact"),
                          localContacts,
                          deviceContacts,
-                         m_lastPushedKeys,
+                         m_lastPushed,
                          &mergedContacts,
                          &contactStats)
         || !mergeEntryLists(this,
                             tr("appointment"),
                             localAppointments,
                             deviceAppointments,
-                            m_lastPushedKeys,
+                            m_lastPushed,
                             &mergedAppointments,
                             &appointmentStats)
         || !mergeEntryLists(this,
                             tr("todo"),
                             localTodos,
                             deviceTodos,
-                            m_lastPushedKeys,
+                            m_lastPushed,
                             &mergedTodos,
                             &todoStats)) {
         m_progress->setVisible(false);
@@ -825,7 +1041,8 @@ void OrganizerWidget::onSyncOrganizer()
 
     if (isSibo) {
         m_statusLabel->setText(tr("Uploading merged organizer data to device…"));
-        if (!pushMergedSiboToDevice(siboAgendaRemote, mergedContacts, mergedAppointments, mergedTodos)) {
+        if (!pushMergedSiboToDevice(siboAgendaRemote, m_selectedDataFile,
+                                    mergedContacts, mergedAppointments, mergedTodos)) {
             m_progress->setVisible(false);
             return;
         }
@@ -837,12 +1054,22 @@ void OrganizerWidget::onSyncOrganizer()
         }
     }
 
-    // Remember what we just pushed so the next sync can tell a genuinely-new
-    // device entry from the stale copy of an entry that was edited here.
-    m_lastPushedKeys.clear();
-    for (OrganizerEntry *e : mergedContacts)     m_lastPushedKeys.insert(entryIdentityKey(e));
-    for (OrganizerEntry *e : mergedAppointments) m_lastPushedKeys.insert(entryIdentityKey(e));
-    for (OrganizerEntry *e : mergedTodos)        m_lastPushedKeys.insert(entryIdentityKey(e));
+    // Remember the *content* we just pushed (identity key -> fingerprint) as the
+    // base for the next sync's 3-way merge: it lets us tell which side changed an
+    // entry, and distinguishes a genuinely-new device entry from the stale copy
+    // of an entry that was edited here.
+    m_lastPushed.clear();
+    auto recordBase = [this](OrganizerEntry *e) {
+        m_lastPushed.insert(entryIdentityKey(e), entryPayloadFingerprint(e));
+    };
+    for (OrganizerEntry *e : mergedContacts)     recordBase(e);
+    for (OrganizerEntry *e : mergedAppointments) recordBase(e);
+    for (OrganizerEntry *e : mergedTodos)        recordBase(e);
+
+    // Render the contacts table with the device file's actual columns (and
+    // remember the schema so it persists for offline viewing).
+    if (!deviceDataSchema.isEmpty())
+        applyContactsSchema(deviceDataSchema.labels, deviceDataSchema.fieldTypes, true);
 
     m_contactsModel->setEntries(mergedContacts);
     m_appointmentsModel->setEntries(mergedAppointments);
@@ -856,6 +1083,10 @@ void OrganizerWidget::onSyncOrganizer()
     m_calendarDirty = false;
 
     saveToStore();   // persist the merged result + new sync snapshot locally
+
+    // Record the successful sync on the profile (shown on the dashboard).
+    if (auto *profile = m_connectionManager->activeProfile())
+        profile->setLastSynced(QDateTime::currentDateTime());
 
     const int totalConflicts = contactStats.conflictCount
                                + appointmentStats.conflictCount
@@ -928,7 +1159,15 @@ OrganizerEntry *OrganizerWidget::createDefaultEntry(OrganizerEntry::Type type, c
     case OrganizerEntry::Type::Todo: {
         auto *entry = new TodoEntry();
         entry->setSummary(tr("New todo"));
-        entry->setPriority(5);
+        entry->setPriority(1);   // highest priority, so it isn't hidden by the Psion's priority filter
+        // Attach to the first known to-do list so it appears on the device (an
+        // unassigned to-do isn't shown in any list on the Psion). Set both the
+        // internal code (for writeback) and the display name (for the List column).
+        if (!m_todoListNames.isEmpty()) {
+            const quint8 code = m_todoListNames.firstKey();
+            entry->setField(QStringLiteral("siboTodoListCode"), static_cast<int>(code));
+            entry->setField(QStringLiteral("todoListName"), m_todoListNames.value(code));
+        }
         return entry;
     }
     case OrganizerEntry::Type::Anniversary: {
@@ -1069,14 +1308,57 @@ bool OrganizerWidget::removeFromSourceModels(OrganizerEntry *entry)
     return true;
 }
 
+// Whether an entry falls on `date`, expanding recurrence (repeatType/interval/
+// end + weekly weekday mask, decoded from the agenda type-5 record on parse).
+static bool entryOccursOn(const OrganizerEntry *e, const QDate &date)
+{
+    if (!e) return false;
+    const QDate start = e->startDateTime().date();
+    if (!start.isValid() || !date.isValid()) return false;
+    if (date == start) return true;
+
+    const QVariant rt = e->field(QStringLiteral("repeatType"));
+    if (!rt.isValid()) return false;            // not recurring → only its start date
+    if (date < start) return false;
+    const QDate end = e->field(QStringLiteral("repeatEndDate")).toDate();
+    if (end.isValid() && date > end) return false;
+
+    const int interval = qMax(1, e->field(QStringLiteral("repeatInterval")).toInt());
+    switch (rt.toInt()) {
+    case 0: {   // daily
+        const qint64 days = start.daysTo(date);
+        return days >= 0 && (days % interval) == 0;
+    }
+    case 1: {   // weekly (on the weekday mask, every `interval` weeks)
+        int mask = e->field(QStringLiteral("repeatWeekdays")).toInt();
+        if (mask == 0) mask = 1 << (start.dayOfWeek() - 1);   // default: start's weekday
+        if (!((mask >> (date.dayOfWeek() - 1)) & 1)) return false;
+        const QDate startWeek = start.addDays(-(start.dayOfWeek() - 1));
+        const QDate dateWeek  = date.addDays(-(date.dayOfWeek() - 1));
+        const qint64 weeks = startWeek.daysTo(dateWeek) / 7;
+        return weeks >= 0 && (weeks % interval) == 0;
+    }
+    case 2: {   // monthly by date
+        if (date.day() != start.day()) return false;
+        const int months = (date.year() - start.year()) * 12 + (date.month() - start.month());
+        return months >= 0 && (months % interval) == 0;
+    }
+    case 4: {   // annually
+        if (date.day() != start.day() || date.month() != start.month()) return false;
+        const int years = date.year() - start.year();
+        return years >= 0 && (years % interval) == 0;
+    }
+    default:    // monthly-by-day (3) is preserved but not expanded here
+        return false;
+    }
+}
+
 void OrganizerWidget::refreshCalendarDayView()
 {
     const QDate selectedDate = m_calendarWidget->selectedDate();
     QList<OrganizerEntry*> dayEntries;
     for (auto *entry : m_calendarEntries) {
-        if (!entry) continue;
-        if (!entry->startDateTime().isValid()) continue;
-        if (entry->startDateTime().date() == selectedDate)
+        if (entryOccursOn(entry, selectedDate))
             dayEntries.append(entry);
     }
     m_calendarDayModel->setEntries(dayEntries);
@@ -1127,7 +1409,289 @@ QString OrganizerWidget::discoverSiboAgendaPath() const
     return found.first();
 }
 
+QStringList OrganizerWidget::discoverSiboDataFiles() const
+{
+    auto *conn = m_connectionManager ? m_connectionManager->connection() : nullptr;
+    RFSV *fs = conn ? conn->rfsvHandle() : nullptr;
+    if (!fs) return {};
+
+    // Data-app databases live in the \DAT directory on any drive (docs/Psionics/
+    // dbf.fmt). Enumerate the present drives and list each drive's \DAT for .DBF
+    // files, so the user can pick whichever database holds their contacts.
+    uint32_t drives = 0;
+    if (fs->devlist(drives) != RFSV::E_PSI_GEN_NONE)
+        return {};
+
+    QStringList found;
+    for (int d = 0; d < 26; ++d) {
+        if (!(drives & (1u << d))) continue;
+        const QString dir = QStringLiteral("%1:\\DAT\\").arg(QChar(QLatin1Char('A' + d)));
+        PlpDir entries;
+        if (fs->dir(dir.toLocal8Bit().constData(), entries) != RFSV::E_PSI_GEN_NONE)
+            continue;
+        for (PlpDirent &entry : entries) {
+            if ((entry.getAttr() & RFSV::PSI_A_DIR) != 0) continue;
+            const QString name = QString::fromStdString(entry.getName()).trimmed();
+            if (name.toUpper().endsWith(QLatin1String(".DBF")))
+                found << (dir + name);
+        }
+    }
+    found.sort(Qt::CaseInsensitive);
+    return found;
+}
+
+void OrganizerWidget::populateDataFileCombo()
+{
+    const QStringList files = discoverSiboDataFiles();
+
+    // activated() (not currentIndexChanged) drives onDataFileChanged, so filling
+    // the combo and setting its index here does not trigger a reload.
+    m_dataFileCombo->clear();
+    m_dataFileCombo->addItems(files);
+    m_dataFileCombo->setEnabled(!files.isEmpty());
+
+    if (files.isEmpty()) {
+        m_selectedDataFile.clear();
+        return;
+    }
+
+    // Restore the saved choice if it still exists; otherwise prefer the default
+    // DATA.DBF, falling back to the first discovered file.
+    QString chosen = m_selectedDataFile.isEmpty()
+                         ? m_store.setting(QStringLiteral("selected_data_file"))
+                         : m_selectedDataFile;
+    if (!files.contains(chosen)) {
+        chosen.clear();
+        for (const QString &f : files) {
+            if (f.endsWith(QLatin1String("DATA.DBF"), Qt::CaseInsensitive)) { chosen = f; break; }
+        }
+        if (chosen.isEmpty()) chosen = files.first();
+    }
+    m_dataFileCombo->setCurrentText(chosen);
+
+    if (chosen != m_selectedDataFile) {
+        m_selectedDataFile = chosen;
+        m_store.setSetting(QStringLiteral("selected_data_file"), chosen);
+        loadFromStore();   // reload contacts + sync tie scoped to the chosen file
+    }
+}
+
+void OrganizerWidget::onDataFileChanged()
+{
+    const QString newFile = m_dataFileCombo->currentText();
+    if (newFile.isEmpty() || newFile == m_selectedDataFile) return;
+
+    // Persist the current file's contacts + tie, switch, then reload the new
+    // file's data so each Data file keeps its own contacts and sync base.
+    saveToStore();
+    m_selectedDataFile = newFile;
+    m_store.setSetting(QStringLiteral("selected_data_file"), newFile);
+    loadFromStore();
+    refreshSelectedDataFileFromDevice();   // pick up this file's real columns from the device
+    m_statusLabel->setText(tr("Contacts now using %1.").arg(newFile));
+}
+
+void OrganizerWidget::refreshSelectedDataFileFromDevice()
+{
+    auto *conn = m_connectionManager ? m_connectionManager->connection() : nullptr;
+    RFSV *fs = conn ? conn->rfsvHandle() : nullptr;
+    auto *profile = m_connectionManager ? m_connectionManager->activeProfile() : nullptr;
+    if (!fs || !profile || profile->platform() != PsionPlatform::SIBO
+        || m_selectedDataFile.isEmpty())
+        return;
+
+    const QString tmpDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation)
+                           + QLatin1String("/psiconnect-sync");
+    QDir().mkpath(tmpDir);
+    const QString local = tmpDir + QLatin1Char('/') + siboRemoteBaseName(m_selectedDataFile);
+
+    const QByteArray remoteB = m_selectedDataFile.toLocal8Bit();
+    const QByteArray localB = local.toLocal8Bit();
+    const auto err = fs->copyFromPsion(remoteB.constData(), localB.constData(), nullptr, nullptr);
+    if (static_cast<int>(err) != 0) {
+        // Locked/absent: leave the locally-cached view untouched. A full Sync will
+        // surface and resolve any access problem.
+        qWarning().noquote() << "[DataFile] refresh skipped (download err="
+                             << static_cast<int>(err) << ") for" << m_selectedDataFile;
+        return;
+    }
+
+    SiboParser parser;
+    const QList<OrganizerEntry*> entries = parser.parse(local);
+    const SiboParser::DataSchema schema = parser.dataSchema();
+    if (!schema.isEmpty())
+        applyContactsSchema(schema.labels, schema.fieldTypes, true);
+
+    // Merge device contacts into the current (store-loaded) view: keep the local
+    // copy for matching records (preserving unsynced edits) and import any record
+    // present only on the device. This never uploads — Sync does the authoritative
+    // two-way merge and writeback.
+    QList<OrganizerEntry*> merged = m_contactsModel->entries();
+    QSet<QString> haveKeys;
+    for (OrganizerEntry *e : merged) haveKeys.insert(entryIdentityKey(e));
+    for (OrganizerEntry *parsed : entries) {
+        if (!parsed || parsed->type() != OrganizerEntry::Type::Contact) continue;
+        const QString key = entryIdentityKey(parsed);
+        if (haveKeys.contains(key)) continue;
+        if (OrganizerEntry *e = cloneOrganizerEntry(parsed)) {
+            merged.append(e);
+            haveKeys.insert(key);
+        }
+    }
+    m_contactsModel->setEntries(merged);
+    saveToStore();
+}
+
+namespace {
+// Calls a callback when its watched widget loses focus. Used to commit a
+// QPlainTextEdit (which has no editingFinished signal) when editing ends. It only
+// overrides the virtual eventFilter, so it needs no Q_OBJECT / moc.
+class FocusOutCommitter : public QObject
+{
+public:
+    FocusOutCommitter(std::function<void()> cb, QObject *parent)
+        : QObject(parent), m_cb(std::move(cb)) {}
+protected:
+    bool eventFilter(QObject *obj, QEvent *e) override
+    {
+        if (e->type() == QEvent::FocusOut) m_cb();
+        return QObject::eventFilter(obj, e);
+    }
+    std::function<void()> m_cb;
+};
+} // namespace
+
+void OrganizerWidget::updateContactDetail(int row)
+{
+    if (!m_contactDetailForm) return;
+
+    // Rebuild the stacked per-field editor for the selected record, adapting each
+    // control to the field's DBF type (text / integer / decimal). Mirrors the
+    // model's columns, so it works for both schema-adaptive and fixed views.
+    while (m_contactDetailForm->rowCount() > 0)
+        m_contactDetailForm->removeRow(0);
+
+    if (row < 0 || row >= m_contactsModel->rowCount())
+        return;
+
+    OrganizerModel *model = m_contactsModel;
+
+    // Commit an edited value back through the model without triggering a rebuild
+    // of the very panel being edited.
+    auto commit = [this, model](int r, int col, const QVariant &v) {
+        m_suppressDetailRebuild = true;
+        model->setData(model->index(r, col), v, Qt::EditRole);
+        m_suppressDetailRebuild = false;
+    };
+
+    const int cols = model->columnCount();
+    for (int c = 0; c < cols; ) {
+        const QString caption = model->headerData(c, Qt::Horizontal).toString();
+        const QModelIndex idx = model->index(row, c);
+
+        // Psion Data "multi-line field": a labelled qstr field followed by one or
+        // more *unlabelled* qstr fields is shown as a single multi-line box, one
+        // physical field per line. Detect such a run here (schema-driven only).
+        if (model->hasDataColumns() && model->columnType(c) == 3) {
+            QVector<int> group{ c };
+            int n = c + 1;
+            while (n < cols && model->columnType(n) == 3 && model->dataLabel(n).isEmpty()) {
+                group.append(n);
+                ++n;
+            }
+            if (group.size() > 1) {
+                QStringList lines;
+                for (int g : group)
+                    lines << model->data(model->index(row, g), Qt::EditRole).toString();
+                auto *edit = new QPlainTextEdit(lines.join(QLatin1Char('\n')));
+                edit->setTabChangesFocus(true);
+                const int rows = qBound(2, group.size(), 6);
+                edit->setFixedHeight(edit->fontMetrics().lineSpacing() * rows + 12);
+                auto *committer = new FocusOutCommitter([commit, edit, group, row]() {
+                    const QStringList ls = edit->toPlainText().split(QLatin1Char('\n'));
+                    for (int i = 0; i < group.size(); ++i) {
+                        // One line per field; any overflow lines fold into the last
+                        // field so no text is lost (each field is capped at 254).
+                        QString v = (i < ls.size()) ? ls.at(i) : QString();
+                        if (i == group.size() - 1 && ls.size() > group.size())
+                            v = QStringList(ls.mid(i)).join(QLatin1Char(' '));
+                        commit(row, group.at(i), v.left(254));
+                    }
+                }, edit);
+                edit->installEventFilter(committer);
+                m_contactDetailForm->addRow(caption + QLatin1Char(':'), edit);
+                c = n;
+                continue;
+            }
+        }
+
+        // Single field: control adapts to the field's type.
+        const QVariant value = model->data(idx, Qt::EditRole);
+        QWidget *editor = nullptr;
+        switch (model->columnType(c)) {
+        case 0:     // word (unsigned 16-bit)
+        case 1: {   // long (signed 32-bit)
+            auto *spin = new QSpinBox;
+            spin->setRange(model->columnType(c) == 0 ? 0 : -2147483647,
+                           model->columnType(c) == 0 ? 65535 : 2147483647);
+            spin->setValue(value.toInt());
+            const int col = c;
+            connect(spin, &QSpinBox::editingFinished, this,
+                    [commit, row, col, spin]() { commit(row, col, spin->value()); });
+            editor = spin;
+            break;
+        }
+        case 2: {   // real (double)
+            auto *spin = new QDoubleSpinBox;
+            spin->setDecimals(4);
+            spin->setRange(-1e12, 1e12);
+            spin->setValue(value.toDouble());
+            const int col = c;
+            connect(spin, &QDoubleSpinBox::editingFinished, this,
+                    [commit, row, col, spin]() { commit(row, col, spin->value()); });
+            editor = spin;
+            break;
+        }
+        default: {  // qstr (text)
+            auto *line = new QLineEdit(value.toString());
+            // A DBF qstr field is at most 254 characters (1-byte length prefix);
+            // cap the editor so the value matches what is written to the device.
+            line->setMaxLength(254);
+            const int col = c;
+            connect(line, &QLineEdit::editingFinished, this,
+                    [commit, row, col, line]() { commit(row, col, line->text()); });
+            editor = line;
+            break;
+        }
+        }
+        m_contactDetailForm->addRow(caption + QLatin1Char(':'), editor);
+        ++c;
+    }
+}
+
+void OrganizerWidget::applyContactsSchema(const QStringList &labels,
+                                          const QVector<quint8> &types, bool persist)
+{
+    m_contactsModel->setDataColumns(labels, types);
+    if (persist && m_store.isOpen() && !m_selectedDataFile.isEmpty())
+        m_store.setSetting(QStringLiteral("schema:") + m_selectedDataFile,
+                           serializeSchema(labels, types));
+}
+
+void OrganizerWidget::loadContactsSchema()
+{
+    QStringList labels;
+    QVector<quint8> types;
+    if (m_store.isOpen() && !m_selectedDataFile.isEmpty()) {
+        const QString json = m_store.setting(QStringLiteral("schema:") + m_selectedDataFile);
+        if (!json.isEmpty())
+            deserializeSchema(json, labels, types);
+    }
+    m_contactsModel->setDataColumns(labels, types);   // empty -> fixed Last/First/… columns
+}
+
 bool OrganizerWidget::pushMergedSiboToDevice(const QString &remoteAgendaPath,
+                                             const QString &remoteContactsPath,
                                              const QList<OrganizerEntry*> &contacts,
                                              const QList<OrganizerEntry*> &appointments,
                                              const QList<OrganizerEntry*> &todos)
@@ -1140,7 +1704,11 @@ bool OrganizerWidget::pushMergedSiboToDevice(const QString &remoteAgendaPath,
                            + QLatin1String("/psiconnect-sync");
     QDir().mkpath(tmpDir);
     const QString localAgenda = tmpDir + QLatin1String("/AGENDA.DBF");
-    const QString localContacts = tmpDir + QLatin1String("/DATA.DBF");
+    // The contacts temp copy (downloaded earlier as the writeback template) is
+    // named after the selected Data file; empty path means no Data file selected.
+    const QString localContacts = remoteContactsPath.isEmpty()
+                                      ? QString()
+                                      : tmpDir + QLatin1Char('/') + siboRemoteBaseName(remoteContactsPath);
 
     SiboParser parser;
     SiboParser::AgendaVariant variant = SiboParser::AgendaVariant::Unknown;
@@ -1163,59 +1731,63 @@ bool OrganizerWidget::pushMergedSiboToDevice(const QString &remoteAgendaPath,
                          << "-> remote" << remoteAgendaPath;
 
     QStringList skipped;
+    QStringList failures;
 
-    // Writeback preserves each file's structure from the freshly-downloaded
+    // Contacts and agenda are independent files: a problem with one must NOT
+    // prevent the other from syncing (a contacts upload failure used to abort
+    // before the agenda — and the to-dos — were ever written).
+
+    // ── Contacts (Data file) ──────────────────────────────────────────────────
+    // Writeback preserves the file's structure from the freshly-downloaded
     // original (the local temp copy). If that template is absent — the device
-    // file didn't exist and the download was skipped — we can't build a valid
-    // file from scratch, so skip that one rather than failing the whole sync.
-    if (QFile::exists(localContacts)) {
+    // file didn't exist and its download was skipped — skip it rather than fail.
+    if (!localContacts.isEmpty() && QFile::exists(localContacts)) {
         if (!parser.writeContacts(localContacts, contacts, localContacts)) {
-            QMessageBox::warning(this, tr("Contacts Upload Failed"), parser.errorString());
-            return false;
+            failures << tr("Contacts: %1").arg(parser.errorString());
+        } else {
+            const QByteArray localContactsPath = localContacts.toLocal8Bit();
+            const QByteArray remoteContactsBytes = remoteContactsPath.toLocal8Bit();
+            auto contactsErr = conn->rfsvHandle()->copyToPsion(
+                localContactsPath.constData(), remoteContactsBytes.constData(), nullptr, nullptr);
+            if (static_cast<int>(contactsErr) != 0)
+                failures << tr("Contacts upload failed (error %1)").arg(static_cast<int>(contactsErr));
         }
-        const QByteArray localContactsPath = localContacts.toLocal8Bit();
-        auto contactsErr = conn->rfsvHandle()->copyToPsion(
-            localContactsPath.constData(), "M:\\DAT\\DATA.DBF", nullptr, nullptr);
-        if (static_cast<int>(contactsErr) != 0) {
-            QMessageBox::warning(this,
-                                 tr("Contacts Upload Failed"),
-                                 tr("Failed to upload DATA.DBF to device (error %1)").arg(static_cast<int>(contactsErr)));
-            return false;
-        }
-    } else {
-        skipped << QStringLiteral("M:\\DAT\\DATA.DBF");
+    } else if (!remoteContactsPath.isEmpty()) {
+        skipped << remoteContactsPath;
     }
 
+    // ── Agenda (appointments + to-dos) ────────────────────────────────────────
     if (QFile::exists(localAgenda)) {
         // localAgenda doubles as the structural template: writeAgenda reads it
         // fully before overwriting it.
         if (!parser.writeAgenda(localAgenda, appointments, todos, variant, localAgenda)) {
-            QMessageBox::warning(this, tr("Agenda Upload Failed"), parser.errorString());
-            return false;
-        }
-        const QByteArray localAgendaPath = localAgenda.toLocal8Bit();
-        const QByteArray remoteAgendaBytes = remoteAgendaPath.toLocal8Bit();
-        auto err = conn->rfsvHandle()->copyToPsion(
-            localAgendaPath.constData(), remoteAgendaBytes.constData(), nullptr, nullptr);
-        qWarning().noquote() << "[OrganizerSync] wrote agenda" << QFileInfo(localAgenda).size()
-                             << "bytes -> upload err=" << static_cast<int>(err);
-        if (static_cast<int>(err) != 0) {
-            QMessageBox::warning(this,
-                                 tr("Agenda Upload Failed"),
-                                 tr("Failed to upload agenda to device (error %1)").arg(static_cast<int>(err)));
-            return false;
+            failures << tr("Agenda: %1").arg(parser.errorString());
+        } else {
+            const QByteArray localAgendaPath = localAgenda.toLocal8Bit();
+            const QByteArray remoteAgendaBytes = remoteAgendaPath.toLocal8Bit();
+            auto err = conn->rfsvHandle()->copyToPsion(
+                localAgendaPath.constData(), remoteAgendaBytes.constData(), nullptr, nullptr);
+            qWarning().noquote() << "[OrganizerSync] wrote agenda" << QFileInfo(localAgenda).size()
+                                 << "bytes (appts=" << appointments.size()
+                                 << "todos=" << todos.size() << ") -> upload err=" << static_cast<int>(err);
+            if (static_cast<int>(err) != 0)
+                failures << tr("Agenda upload failed (error %1)").arg(static_cast<int>(err));
         }
     } else {
         skipped << remoteAgendaPath;
     }
 
+    if (!failures.isEmpty()) {
+        QMessageBox::warning(this, tr("Organizer Sync"),
+            tr("Some data could not be written to the device:\n%1").arg(failures.join(QLatin1Char('\n'))));
+    }
     if (!skipped.isEmpty()) {
         QMessageBox::information(this, tr("Organizer Sync"),
             tr("These files don't exist on the device and were not written "
                "(create them in the matching app first):\n%1").arg(skipped.join(QLatin1Char('\n'))));
     }
 
-    return true;
+    return failures.isEmpty();
 }
 
 bool OrganizerWidget::pushMergedEpocToDevice(const QList<OrganizerEntry*> &contacts,

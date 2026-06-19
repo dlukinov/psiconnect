@@ -39,7 +39,18 @@ void ProfileManager::load()
         if (err.error != QJsonParseError::NoError || !doc.isObject()) continue;
         auto *profile = new PdaProfile(doc.object(), this);
         m_profiles.append(profile);
+        wireProfile(profile);
     }
+}
+
+void ProfileManager::wireProfile(PdaProfile *profile)
+{
+    // Persist and broadcast whenever a profile's data changes (last-connected,
+    // last-synced, port, …) so timestamps survive restarts and the UI updates.
+    connect(profile, &PdaProfile::modified, this, [this, profile]() {
+        save();
+        emit profileModified(profile);
+    });
 }
 
 void ProfileManager::save() const
@@ -75,6 +86,7 @@ PdaProfile* ProfileManager::createProfile(const QString &name)
     p->setName(name);
     p->setVaultPath(vaultPathForUid(p->uid()));
     m_profiles.append(p);
+    wireProfile(p);
     QDir().mkpath(p->vaultPath());
     save();
     emit profileAdded(p);

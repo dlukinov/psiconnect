@@ -80,6 +80,14 @@ DashboardWidget::DashboardWidget(ProfileManager *pm,
     refreshProfiles();
     connect(m_infoWatcher, &QFutureWatcher<DeviceInfoWidget::DeviceData>::finished,
             this, &DashboardWidget::onDeviceInfoReady);
+
+    // Refresh the detail panel live when the shown profile changes (e.g. its
+    // last-synced timestamp is updated after a sync).
+    connect(m_profileManager, &ProfileManager::profileModified, this,
+            [this](PdaProfile *p) {
+                if (p == selectedProfile())
+                    onProfileSelectionChanged();
+            });
 }
 
 void DashboardWidget::setupUi()

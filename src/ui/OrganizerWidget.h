@@ -2,8 +2,12 @@
 
 #include <QWidget>
 #include <QList>
+#include <QMap>
+#include <QHash>
 #include <QSet>
 #include <QString>
+#include <QStringList>
+#include <QVector>
 #include "organizer/OrganizerEntry.h"
 #include "organizer/OrganizerStore.h"
 
@@ -18,6 +22,7 @@ class QPushButton;
 class QLabel;
 class QProgressBar;
 class QCalendarWidget;
+class QFormLayout;
 QT_END_NAMESPACE
 
 class OrganizerModel;
@@ -43,6 +48,7 @@ private slots:
     void onExportVcf();
     void onImportIcs();
     void onCalendarDateChanged();
+    void onDataFileChanged();   // user picked a different \DAT\*.DBF as the contacts store
 
 private:
     enum class SiboAgendaKind {
@@ -55,6 +61,18 @@ private:
     void refreshCalendarDayView();
     void loadFromStore();   // open the active profile's db and populate the models
     void saveToStore();     // persist the models + sync snapshot to the active profile's db
+    void editEntry(OrganizerEntry *entry);   // open the full editor dialog
+    QStringList discoverSiboDataFiles() const;  // \DAT\*.DBF across all device drives
+    void populateDataFileCombo();               // fill the picker from the device + restore selection
+    // Pull the selected Data file's current schema (and any device-only records)
+    // from the device, so the table shows the file's real structure even if it
+    // was never synced by this build. Read-only: never uploads. No-op offline.
+    void refreshSelectedDataFileFromDevice();
+    void updateContactDetail(int row);          // rebuild the stacked field/value panel
+    // Apply (and optionally persist) the selected Data file's field schema to the
+    // contacts table so it shows the file's actual columns.
+    void applyContactsSchema(const QStringList &labels, const QVector<quint8> &types, bool persist);
+    void loadContactsSchema();                  // restore the persisted schema for the selected file
     OrganizerEntry *createDefaultEntry(OrganizerEntry::Type type, const QDate &day) const;
     void addEntryToModel(OrganizerModel *model, OrganizerEntry::Type type, bool useCalendarDate);
     void duplicateFromModelSelection(QTableView *view, OrganizerModel *model);
@@ -64,6 +82,7 @@ private:
     bool removeFromSourceModels(OrganizerEntry *entry);
     QString discoverSiboAgendaPath() const;
     bool pushMergedSiboToDevice(const QString &remoteAgendaPath,
+                                const QString &remoteContactsPath,
                                 const QList<OrganizerEntry*> &contacts,
                                 const QList<OrganizerEntry*> &appointments,
                                 const QList<OrganizerEntry*> &todos);
@@ -79,7 +98,10 @@ private:
     OrganizerModel    *m_calendarDayModel;
 
     QTabWidget   *m_tabs;
+    QComboBox    *m_dataFileCombo;   // chooses which \DAT\*.DBF backs the Contacts view
     QTableView   *m_contactsView;
+    QFormLayout  *m_contactDetailForm{nullptr};   // stacked per-field editor for the selected record
+    bool          m_suppressDetailRebuild{false}; // guard: don't rebuild while committing an edit
     QTableView   *m_appointmentsView;
     QTableView   *m_todosView;
     QCalendarWidget *m_calendarWidget;
@@ -94,13 +116,22 @@ private:
 
     QList<OrganizerEntry*> m_calendarEntries;
     bool m_calendarDirty{false};
+
+    // Device path of the \DAT\*.DBF currently used as the contacts store. Empty
+    // until a device is connected and a file is discovered/selected. Contacts and
+    // their sync tie are persisted per this path.
+    QString m_selectedDataFile;
     SiboAgendaKind m_lastSiboAgendaKind{SiboAgendaKind::Unknown};
 
-    // Identity keys of the entries pushed at the last successful sync, used to
-    // distinguish a genuinely-new device entry from the stale copy of an entry
-    // edited locally (whose identity key changed).
-    QSet<QString> m_lastPushedKeys;
+    // Identity key -> content fingerprint of each entry pushed at the last
+    // successful sync. Acts as the base for the 3-way merge: it tells whether the
+    // app side or the device side actually changed an entry, and distinguishes a
+    // genuinely-new device entry from the stale copy of one edited locally.
+    QHash<QString, QString> m_lastPushed;
 
     // Per-profile local persistence (SQLite in the active profile's vault).
     OrganizerStore m_store;
+
+    // To-do list definitions (code -> name) from the last agenda sync, for the editor.
+    QMap<quint8, QString> m_todoListNames;
 };

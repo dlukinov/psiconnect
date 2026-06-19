@@ -5,6 +5,8 @@
 #include <QList>
 #include <QMap>
 #include <QObject>
+#include <QStringList>
+#include <QVector>
 #include <memory>
 #include <vector>
 
@@ -32,6 +34,21 @@ public:
         Unknown,
         Series3t,
         Series3aLike
+    };
+
+    // Schema of a Data-app (.DBF) file: the per-field on-disk types (0=word,
+    // 1=long, 2=real, 3=qstr; see dbf.fmt) and the user-defined column labels.
+    // Exposed so the UI can render the file's actual columns and build an editor
+    // that adapts to its structure. labels may be shorter than fieldTypes.
+    struct DataSchema {
+        QVector<quint8> fieldTypes;
+        QStringList     labels;
+        bool isEmpty() const { return fieldTypes.isEmpty(); }
+        int fieldCount() const { return fieldTypes.size(); }
+        QString labelAt(int i) const {
+            return (i >= 0 && i < labels.size() && !labels.at(i).isEmpty())
+                       ? labels.at(i) : QString();
+        }
     };
 
     explicit SiboParser(QObject *parent = nullptr);
@@ -76,6 +93,37 @@ public:
     /** To-do list definitions (internal code -> name) found in the last agenda parsed. */
     QMap<quint8, QString> todoLists() const { return m_todoLists; }
 
+    /** Field schema of the last Data (.DBF) file parsed (empty for agenda files). */
+    DataSchema dataSchema() const { return m_dataSchema; }
+
+    // Build the raw Series-3a sub-records used by the editor. The repeat record's
+    // associated-entry position is patched in at write time (left 0 here).
+    //   repeatType: 0=daily, 1=weekly, 2=monthly-by-date, 4=annually
+    //   assocType:  the entry's record type (1=timed, 2=all-day, 3=anniv, 4=todo)
+    static QByteArray buildRepeatRecord(int repeatType, int interval,
+                                        const QDate &endDate, int weekdayMask,
+                                        const QDate &start, int assocType);
+    /** 11-byte alarm part: minutes before 23:59 + sound-name qstr. */
+    static QByteArray buildAlarmPart(int minutesBefore, const QString &soundName);
+
+    /**
+     * Decode an Agenda memo part (the raw bytes captured as `siboMemoRaw`,
+     * starting at the length word) to plain text. The text lives in an embedded
+     * Word type-8 record; this locates it and decodes it via WordReader.
+     * @param encrypted  set true if the memo is password-protected (text empty).
+     */
+    static QString memoToText(const QByteArray &memoRaw, bool *encrypted = nullptr);
+
+    /**
+     * Rebuild an Agenda memo part from edited @p text, preserving the structural
+     * components (type-1 view settings and type-9 style runs) of @p originalMemoRaw
+     * where present and only replacing the type-8 text. Returns an empty array for
+     * empty text (i.e. "no memo"). For an entry that had no memo, a minimal
+     * default structure is synthesised. Encrypted memos cannot be rebuilt and are
+     * returned unchanged.
+     */
+    static QByteArray buildMemo(const QString &text, const QByteArray &originalMemoRaw);
+
 signals:
     void progressChanged(int current, int total);
 
@@ -84,6 +132,7 @@ private:
     QString m_errorString;
     AgendaVariant m_detectedAgendaVariant{AgendaVariant::Unknown};
     QMap<quint8, QString> m_todoLists;
+    DataSchema m_dataSchema;
 
     bool parseContacts(const QString &filePath);
     bool parseAgenda(const QString &filePath);

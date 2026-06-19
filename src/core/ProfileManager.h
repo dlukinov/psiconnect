@@ -49,10 +49,14 @@ public:
 signals:
     void profileAdded(PdaProfile *profile);
     void profileRemoved(const QString &uid);
+    /** A profile's data changed (e.g. last-connected / last-synced timestamps). */
+    void profileModified(PdaProfile *profile);
 
 private:
     QString profilesDir() const;
     QString profileFilePath(const QString &uid) const;
+    /** Connect a profile so its changes auto-persist and notify listeners. */
+    void wireProfile(PdaProfile *profile);
 
     QList<PdaProfile*> m_profiles;
 };

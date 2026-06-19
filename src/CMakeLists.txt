@@ -16,6 +16,7 @@ set(SOURCES
     # Organizer
     organizer/OrganizerEntry.cpp
     organizer/SiboParser.cpp
+    organizer/WordReader.cpp
     organizer/EpocParser.cpp
     organizer/VCalExporter.cpp
     organizer/OrganizerModel.cpp
@@ -24,6 +25,7 @@ set(SOURCES
     # UI
     ui/MainWindow.cpp
     ui/ProfileDialog.cpp
+    ui/EventEditorDialog.cpp
     ui/DashboardWidget.cpp
     ui/DeviceInfoWidget.cpp
     ui/FileManagerWidget.cpp
@@ -55,6 +57,7 @@ set(HEADERS
 
     organizer/OrganizerEntry.h
     organizer/SiboParser.h
+    organizer/WordReader.h
     organizer/EpocParser.h
     organizer/VCalExporter.h
     organizer/OrganizerModel.h
@@ -62,6 +65,7 @@ set(HEADERS
 
     ui/MainWindow.h
     ui/ProfileDialog.h
+    ui/EventEditorDialog.h
     ui/DashboardWidget.h
     ui/FileManagerWidget.h
     ui/OrganizerWidget.h
