@@ -1471,9 +1471,46 @@ void OrganizerWidget::onImportVcf()
 
 void OrganizerWidget::onImportIcs()
 {
-    QMessageBox::information(this, tr("Import"),
-        tr("iCalendar import: select an .ics file to import events into the Psion.\n"
-           "(Full two-way sync coming in a future release.)"));
+    const QString path = QFileDialog::getOpenFileName(
+        this, tr("Import iCalendar"), {}, tr("iCalendar (*.ics)"));
+    if (path.isEmpty()) return;
+
+    VCalExporter imp;
+    const QList<OrganizerEntry*> entries = imp.importFromIcs(path);
+    if (entries.isEmpty()) {
+        const QString err = imp.errorString();
+        m_statusLabel->setText(err.isEmpty() ? tr("No events found in %1").arg(path) : err);
+        if (!err.isEmpty()) QMessageBox::warning(this, tr("Import Failed"), err);
+        return;
+    }
+
+    QList<OrganizerEntry*> appts = m_appointmentsModel->entries();
+    QList<OrganizerEntry*> todos = m_todosModel->entries();
+    // Skip events that already exist (same summary + date) so re-importing the
+    // same file is idempotent rather than duplicating everything.
+    QSet<QString> seen;
+    for (OrganizerEntry *e : appts) seen.insert(entryIdentityKey(e));
+    for (OrganizerEntry *e : todos) seen.insert(entryIdentityKey(e));
+
+    int nAppts = 0, nTodos = 0, nSkipped = 0;
+    for (OrganizerEntry *e : entries) {
+        const QString key = entryIdentityKey(e);
+        if (seen.contains(key)) { delete e; ++nSkipped; continue; }
+        seen.insert(key);
+        if (e->type() == OrganizerEntry::Type::Todo) { todos << e; ++nTodos; }
+        else                                         { appts << e; ++nAppts; }
+    }
+    m_appointmentsModel->setEntries(appts);
+    m_todosModel->setEntries(todos);
+    m_calendarEntries = appts;
+    for (OrganizerEntry *t : todos) m_calendarEntries.append(t);
+    refreshCalendarDayView();
+    saveToStore();
+    QString status = tr("Imported %1 events, %2 to-dos. Press Sync to push them to the device.")
+                         .arg(nAppts).arg(nTodos);
+    if (nSkipped > 0)
+        status += tr(" (%1 already present, skipped.)").arg(nSkipped);
+    m_statusLabel->setText(status);
 }
 
 void OrganizerWidget::onManageTodoLists()

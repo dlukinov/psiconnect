@@ -31,6 +31,13 @@ public:
      */
     bool exportToVcf(const QList<OrganizerEntry*> &entries, const QString &filePath);
 
+    /**
+     * Parse the VEVENT / VTODO blocks of an iCalendar (.ics) file into new
+     * OrganizerEntry objects (appointments / anniversaries / to-dos). The caller
+     * owns the returned pointers. Returns an empty list on error.
+     */
+    QList<OrganizerEntry*> importFromIcs(const QString &filePath);
+
     QString errorString() const;
 
 private:
