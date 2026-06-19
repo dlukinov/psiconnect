@@ -49,7 +49,8 @@ QDateTime icsParseDateTime(const QString &value, bool *dateOnly)
 
 } // namespace
 
-QList<OrganizerEntry*> VCalExporter::importFromIcs(const QString &filePath)
+QList<OrganizerEntry*> VCalExporter::importFromIcs(const QString &filePath,
+                                                   const QByteArray &sourceCodec)
 {
     m_errorString.clear();
     QList<OrganizerEntry*> out;
@@ -60,7 +61,8 @@ QList<OrganizerEntry*> VCalExporter::importFromIcs(const QString &filePath)
         return out;
     }
     QTextStream in(&f);
-    in.setCodec("UTF-8");
+    in.setCodec(sourceCodec.isEmpty() ? QByteArrayLiteral("UTF-8").constData()
+                                      : sourceCodec.constData());
 
     // Unfold continuation lines (a leading space/tab continues the previous line).
     QStringList lines;

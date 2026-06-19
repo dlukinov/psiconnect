@@ -58,5 +58,6 @@ public:
      * returned entries. Returns an empty list (and sets *error) on failure.
      */
     static QList<OrganizerEntry*> importVcf(const QString &filePath, const Mapping &map,
-                                            int columnCount, QString *error);
+                                            int columnCount, QString *error,
+                                            const QByteArray &sourceCodec = "UTF-8");
 };

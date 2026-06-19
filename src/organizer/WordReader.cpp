@@ -1,4 +1,5 @@
 #include "WordReader.h"
+#include "PsionText.h"
 
 namespace {
 
@@ -38,15 +39,19 @@ QList<WordReader::Record> WordReader::splitRecords(const QByteArray &bytes, int 
 
 QString WordReader::decodeType8(const QByteArray &type8Data)
 {
+    // Decode the whole run through the device code page, then translate the
+    // special control characters (all < 32, which every single-byte page maps to
+    // the same control code point).
+    const QString decoded = PsionText::decode(type8Data);
     QString out;
-    out.reserve(type8Data.size());
-    for (char c : type8Data) {
-        switch (c) {
+    out.reserve(decoded.size());
+    for (QChar ch : decoded) {
+        switch (ch.unicode()) {
         case WpParagraph:  out.append(QLatin1Char('\n')); break;
         case WpHardHyphen: out.append(QLatin1Char('-'));  break;
         case WpSoftHyphen: /* dropped */                  break;
         case WpHardSpace:  out.append(QLatin1Char(' '));  break;
-        default:           out.append(QLatin1Char(c));    break;
+        default:           out.append(ch);                break;
         }
     }
     return out;
@@ -65,7 +70,7 @@ QByteArray WordReader::encodeType8(const QString &text)
         if (ch == QLatin1Char('\n'))
             out.append(WpParagraph);
         else
-            out.append(static_cast<char>(ch.toLatin1()));
+            out.append(PsionText::encode(QString(ch)));   // device code page
     }
     return out;
 }

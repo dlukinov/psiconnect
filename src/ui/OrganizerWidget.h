@@ -78,6 +78,8 @@ private:
     void refreshSelectedDataFileFromDevice();
     void updateContactDetail(int row);          // rebuild the stacked field/value panel
     QStringList currentContactColumnLabels() const;   // header labels of the contacts table
+    void applyDeviceCodePage(const QByteArray &codecName);   // set + persist the SIBO code page
+    void populateEncodingCombo();   // fill the toolbar device-encoding picker
 
     // Resizable, persisted table column layouts (per profile; per-DBF for contacts).
     void setupResizableColumns(QTableView *view);
@@ -133,6 +135,7 @@ private:
     QPushButton  *m_exportVcfBtn;
     QPushButton  *m_importBtn;
     QPushButton  *m_importVcfBtn;
+    QComboBox    *m_encodingCombo;   // device (SIBO) text code page
     QComboBox    *m_calendarAddTypeCombo;
     QLabel       *m_statusLabel;
     QProgressBar *m_progress;

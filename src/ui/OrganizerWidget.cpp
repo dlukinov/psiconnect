@@ -10,8 +10,10 @@
 #include "organizer/EpocParser.h"
 #include "organizer/VCalExporter.h"
 #include "organizer/VCardMapper.h"
+#include "organizer/PsionText.h"
 #include "VCardFieldMapDialog.h"
 #include "TodoListsDialog.h"
+#include "ImportEncodingDialog.h"
 
 #include "rfsv.h"
 #include "rpcs.h"
@@ -502,6 +504,18 @@ void OrganizerWidget::setupUi()
     globalToolbar->addWidget(m_importBtn);
     globalToolbar->addWidget(m_importVcfBtn);
     globalToolbar->addStretch();
+    // Device (SIBO) text code page — read/switch without importing. Defaults to
+    // the profile's saved page; changing it persists and re-reads on the next sync.
+    globalToolbar->addWidget(new QLabel(tr("Encoding:"), this));
+    m_encodingCombo = new QComboBox(this);
+    m_encodingCombo->setToolTip(tr("Code page used for SIBO device text (the Psion is not Unicode)"));
+    globalToolbar->addWidget(m_encodingCombo);
+    connect(m_encodingCombo, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
+        applyDeviceCodePage(m_encodingCombo->currentData().toByteArray());
+        m_statusLabel->setText(tr("Text encoding set to %1. Sync to re-read device text.")
+                                   .arg(m_encodingCombo->currentText()));
+    });
+    populateEncodingCombo();
 
     m_tabs = new QTabWidget(this);
 
@@ -758,6 +772,14 @@ void OrganizerWidget::loadFromStore()
         qWarning() << "OrganizerWidget: could not open store" << dbPath << ":" << m_store.errorString();
         return;
     }
+
+    // Apply this profile's SIBO device code page so all device text is decoded/
+    // encoded correctly. Defaults to CP1251 (Cyrillic) — the primary target; a
+    // Western device should be switched to Windows-1252 via an import. ASCII is
+    // identical across these pages, so English data is unaffected.
+    PsionText::setCodePage(
+        m_store.setting(QStringLiteral("device_codepage"), QStringLiteral("Windows-1251")).toLatin1());
+    populateEncodingCombo();   // reflect this profile's page in the toolbar picker
 
     // Contacts are scoped to the selected Data file. Restore the saved choice if
     // we don't already have one (the device combo refines this on connect).
@@ -1288,6 +1310,25 @@ QStringList OrganizerWidget::currentContactColumnLabels() const
     return labels;
 }
 
+void OrganizerWidget::applyDeviceCodePage(const QByteArray &codecName)
+{
+    PsionText::setCodePage(codecName);
+    if (m_store.isOpen())
+        m_store.setSetting(QStringLiteral("device_codepage"), QString::fromLatin1(codecName));
+    populateEncodingCombo();   // keep the toolbar picker in sync (e.g. set via import)
+}
+
+void OrganizerWidget::populateEncodingCombo()
+{
+    if (!m_encodingCombo) return;
+    QSignalBlocker block(m_encodingCombo);
+    m_encodingCombo->clear();
+    for (const auto &p : PsionText::availableCodePages())
+        m_encodingCombo->addItem(p.first, p.second);
+    const int idx = m_encodingCombo->findData(PsionText::codePage());
+    m_encodingCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+}
+
 void OrganizerWidget::setupResizableColumns(QTableView *view)
 {
     // Multi-row selection so the Delete action can remove several records at once.
@@ -1398,6 +1439,11 @@ void OrganizerWidget::onImportVcf()
         this, tr("Import vCard"), {}, tr("vCard (*.vcf)"));
     if (path.isEmpty()) return;
 
+    ImportEncodingDialog enc(PsionText::codePage(), this);
+    if (enc.exec() != QDialog::Accepted) return;
+    applyDeviceCodePage(enc.targetCodec());
+    const QByteArray sourceCodec = enc.sourceCodec();
+
     const QStringList labels = currentContactColumnLabels();
     const QString key = QStringLiteral("vcard_map:") + m_selectedDataFile;
     VCardMapper::Mapping map = m_store.isOpen()
@@ -1411,7 +1457,7 @@ void OrganizerWidget::onImportVcf()
 
     QString err;
     const QList<OrganizerEntry*> imported =
-        VCardMapper::importVcf(path, map, m_contactsModel->columnCount(), &err);
+        VCardMapper::importVcf(path, map, m_contactsModel->columnCount(), &err, sourceCodec);
     if (imported.isEmpty()) {
         m_statusLabel->setText(err.isEmpty() ? tr("No contacts found in %1").arg(path) : err);
         if (!err.isEmpty()) QMessageBox::warning(this, tr("Import Failed"), err);
@@ -1506,8 +1552,12 @@ void OrganizerWidget::onImportIcs()
         this, tr("Import iCalendar"), {}, tr("iCalendar (*.ics)"));
     if (path.isEmpty()) return;
 
+    ImportEncodingDialog enc(PsionText::codePage(), this);
+    if (enc.exec() != QDialog::Accepted) return;
+    applyDeviceCodePage(enc.targetCodec());
+
     VCalExporter imp;
-    const QList<OrganizerEntry*> entries = imp.importFromIcs(path);
+    const QList<OrganizerEntry*> entries = imp.importFromIcs(path, enc.sourceCodec());
     if (entries.isEmpty()) {
         const QString err = imp.errorString();
         m_statusLabel->setText(err.isEmpty() ? tr("No events found in %1").arg(path) : err);

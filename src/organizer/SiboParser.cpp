@@ -1,6 +1,7 @@
 #include "SiboParser.h"
 #include "OrganizerEntry.h"
 #include "WordReader.h"
+#include "PsionText.h"
 
 #include <QDataStream>
 #include <QDate>
@@ -57,7 +58,7 @@ static QString readQStr(const QByteArray &data, int offset, int *nextOffset = nu
     const int start = offset + 1;
     const int end = qMin(start + len, data.size());
     if (nextOffset) *nextOffset = end;
-    return QString::fromLatin1(data.mid(start, end - start));
+    return PsionText::decode(data.mid(start, end - start));
 }
 
 // SIBO agenda day numbers count days from 1970-01-01 (verified against a
@@ -93,11 +94,11 @@ static quint16 timeToMinutes(const QTime &time)
 
 static QByteArray writeQStr(const QString &text)
 {
-    QByteArray latin = text.toLatin1();
-    if (latin.size() > 254) latin = latin.left(254);
+    QByteArray bytes = PsionText::encode(text);
+    if (bytes.size() > 254) bytes = bytes.left(254);
     QByteArray out;
-    out.append(static_cast<char>(latin.size()));
-    out.append(latin);
+    out.append(static_cast<char>(bytes.size()));
+    out.append(bytes);
     return out;
 }
 
@@ -509,11 +510,11 @@ bool SiboParser::parseContacts(const QString &filePath)
             QByteArray raw;
             QString val;
             QVariant typed;
-            if (fixed < 0) { // qstr: length byte + Latin-1 chars
+            if (fixed < 0) { // qstr: length byte + code-page chars
                 const int l = static_cast<quint8>(data.at(fp));
                 const int total = qMin(1 + l, dend - fp);
                 raw = data.mid(fp, total);
-                val = QString::fromLatin1(data.mid(fp + 1, qMax(0, total - 1)));
+                val = PsionText::decode(data.mid(fp + 1, qMax(0, total - 1)));
                 typed = val;
                 fp += total;
             } else {
@@ -658,15 +659,15 @@ bool SiboParser::parseAgenda(const QString &filePath)
                     appt->setField(QStringLiteral("siboAlarmMinutesBeforeDayEnd"), f4);
                     appt->setField(QStringLiteral("sibo3tDayListPosition"), f3);
                     appt->setField(QStringLiteral("siboRepeating"), isRepeating);
-                    if (isRepeating && text.size() >= 6) {
-                        const QByteArray rawText = text.toLatin1();
-                        if (rawText.size() >= 6) {
-                            const QByteArray rpt = rawText.right(6);
-                            appt->setField(QStringLiteral("siboRepeatType"), static_cast<quint8>(rpt.at(0)));
-                            appt->setField(QStringLiteral("siboRepeatInterval"), static_cast<quint8>(rpt.at(1)));
-                            appt->setField(QStringLiteral("siboRepeatFirstDay"), readLe16(rpt, 2));
-                            appt->setField(QStringLiteral("siboRepeatLastDay"), readLe16(rpt, 4));
-                        }
+                    // The Series 3t repeat descriptor is 6 *binary* bytes at the end
+                    // of the text qstr — read them from the raw record, not the
+                    // code-page-decoded string, so a non-Latin1 page can't corrupt them.
+                    if (isRepeating && (next - 9) >= 6) {
+                        const QByteArray rpt = recData.mid(next - 6, 6);
+                        appt->setField(QStringLiteral("siboRepeatType"), static_cast<quint8>(rpt.at(0)));
+                        appt->setField(QStringLiteral("siboRepeatInterval"), static_cast<quint8>(rpt.at(1)));
+                        appt->setField(QStringLiteral("siboRepeatFirstDay"), readLe16(rpt, 2));
+                        appt->setField(QStringLiteral("siboRepeatLastDay"), readLe16(rpt, 4));
                     }
                     m_entries.push_back(std::unique_ptr<OrganizerEntry>(appt));
                 } else {
@@ -879,7 +880,7 @@ bool SiboParser::parseAgenda(const QString &filePath)
             const quint8 code = static_cast<quint8>(recData.at(1));
             int nameEnd = 2;
             while (nameEnd < recData.size() && recData.at(nameEnd) != '\0') ++nameEnd;
-            QString name = QString::fromLatin1(recData.mid(2, nameEnd - 2)).trimmed();
+            QString name = PsionText::decode(recData.mid(2, nameEnd - 2)).trimmed();
             if (name.isEmpty())
                 name = tr("To-do list %1").arg(code);
             m_todoLists.insert(code, name);
@@ -1080,7 +1081,7 @@ static void patchTodoListName(QByteArray &data, const QString &name)
 {
     if (data.size() < 19) return;
     for (int i = 2; i <= 18; ++i) data[i] = '\0';
-    const QByteArray n = name.toLatin1().left(16);
+    const QByteArray n = PsionText::encode(name).left(16);
     for (int i = 0; i < n.size(); ++i) data[2 + i] = n[i];
 }
 

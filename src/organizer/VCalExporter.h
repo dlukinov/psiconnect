@@ -36,7 +36,8 @@ public:
      * OrganizerEntry objects (appointments / anniversaries / to-dos). The caller
      * owns the returned pointers. Returns an empty list on error.
      */
-    QList<OrganizerEntry*> importFromIcs(const QString &filePath);
+    QList<OrganizerEntry*> importFromIcs(const QString &filePath,
+                                         const QByteArray &sourceCodec = "UTF-8");
 
     QString errorString() const;
 

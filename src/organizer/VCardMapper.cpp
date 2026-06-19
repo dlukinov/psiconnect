@@ -144,7 +144,8 @@ bool VCardMapper::exportVcf(const QList<OrganizerEntry*> &contacts, const Mappin
 }
 
 QList<OrganizerEntry*> VCardMapper::importVcf(const QString &filePath, const Mapping &map,
-                                              int columnCount, QString *error)
+                                              int columnCount, QString *error,
+                                              const QByteArray &sourceCodec)
 {
     QList<OrganizerEntry*> out;
     QFile f(filePath);
@@ -153,7 +154,8 @@ QList<OrganizerEntry*> VCardMapper::importVcf(const QString &filePath, const Map
         return out;
     }
     QTextStream in(&f);
-    in.setCodec("UTF-8");
+    in.setCodec(sourceCodec.isEmpty() ? QByteArrayLiteral("UTF-8").constData()
+                                      : sourceCodec.constData());
 
     // Unfold folded lines (a leading space/tab continues the previous line).
     QStringList lines;

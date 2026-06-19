@@ -17,6 +17,7 @@ set(SOURCES
     organizer/OrganizerEntry.cpp
     organizer/SiboParser.cpp
     organizer/WordReader.cpp
+    organizer/PsionText.cpp
     organizer/EpocParser.cpp
     organizer/VCalExporter.cpp
     organizer/OrganizerModel.cpp
@@ -29,6 +30,7 @@ set(SOURCES
     ui/EventEditorDialog.cpp
     ui/VCardFieldMapDialog.cpp
     ui/TodoListsDialog.cpp
+    ui/ImportEncodingDialog.cpp
     ui/DashboardWidget.cpp
     ui/DeviceInfoWidget.cpp
     ui/FileManagerWidget.cpp
@@ -61,6 +63,7 @@ set(HEADERS
     organizer/OrganizerEntry.h
     organizer/SiboParser.h
     organizer/WordReader.h
+    organizer/PsionText.h
     organizer/EpocParser.h
     organizer/VCalExporter.h
     organizer/OrganizerModel.h
@@ -72,6 +75,7 @@ set(HEADERS
     ui/EventEditorDialog.h
     ui/VCardFieldMapDialog.h
     ui/TodoListsDialog.h
+    ui/ImportEncodingDialog.h
     ui/DashboardWidget.h
     ui/FileManagerWidget.h
     ui/OrganizerWidget.h
