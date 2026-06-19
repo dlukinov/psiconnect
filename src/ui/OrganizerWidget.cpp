@@ -1713,12 +1713,28 @@ static bool entryOccursOn(const OrganizerEntry *e, const QDate &date)
         const int months = (date.year() - start.year()) * 12 + (date.month() - start.month());
         return months >= 0 && (months % interval) == 0;
     }
+    case 3: {   // monthly by day (e.g. "2nd Tuesday", "last Friday")
+        const QByteArray masks = e->field(QStringLiteral("repeatMonthlyMasks")).toByteArray();
+        if (masks.size() < 5) return false;
+        const int months = (date.year() - start.year()) * 12 + (date.month() - start.month());
+        if (months < 0 || (months % interval) != 0) return false;
+        const int weekday = date.dayOfWeek() - 1;          // 0 = Mon … 6 = Sun
+        const int nth = (date.day() - 1) / 7;              // 0 = 1st … 3 = 4th, 4 = 5th
+        const bool isLast = (date.day() + 7 > date.daysInMonth());
+        auto weekdaySet = [&](int weekIdx) {
+            return (static_cast<quint8>(masks.at(weekIdx)) >> weekday) & 1;
+        };
+        // masks index: 0=1st, 1=2nd, 2=3rd, 3=4th, 4=last.
+        if (nth <= 3 && weekdaySet(nth)) return true;
+        if (isLast && weekdaySet(4)) return true;
+        return false;
+    }
     case 4: {   // annually
         if (date.day() != start.day() || date.month() != start.month()) return false;
         const int years = date.year() - start.year();
         return years >= 0 && (years % interval) == 0;
     }
-    default:    // monthly-by-day (3) is preserved but not expanded here
+    default:
         return false;
     }
 }

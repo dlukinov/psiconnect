@@ -919,6 +919,9 @@ bool SiboParser::parseAgenda(const QString &filePath)
         if ((repeatByte & 0x07) == 1 && raw.size() >= 7)     // weekly: weekday mask
             entry->setField(QStringLiteral("repeatWeekdays"),
                             static_cast<int>(static_cast<quint8>(raw.at(5))));
+        if ((repeatByte & 0x07) == 3 && raw.size() >= 10)    // monthly-by-day: 5 week masks
+            entry->setField(QStringLiteral("repeatMonthlyMasks"),  // 1st,2nd,3rd,4th,last
+                            raw.mid(5, 5));
         ++linkedRepeats;
     }
     if (!repeatRecords.isEmpty())
