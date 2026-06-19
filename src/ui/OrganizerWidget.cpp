@@ -519,8 +519,6 @@ void OrganizerWidget::setupUi()
     m_contactsView = new QTableView(contactsPage);
     m_contactsView->setModel(m_contactsModel);
     setupResizableColumns(m_contactsView);
-    m_contactsView->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_contactsView->setSelectionMode(QAbstractItemView::SingleSelection);
     // The list is for selection only; editing happens in the detail panel below.
     m_contactsView->setEditTriggers(QAbstractItemView::NoEditTriggers);
     contactsLayout->addLayout(contactsToolbar);
@@ -717,6 +715,7 @@ void OrganizerWidget::setupUi()
 
     // Any local change marks the calendar dirty and persists to the profile's db.
     auto onChange = [this]() {
+        if (m_bulkOp) return;   // a bulk op persists once when it finishes
         m_calendarDirty = true;
         saveToStore();
     };
@@ -1263,6 +1262,10 @@ QStringList OrganizerWidget::currentContactColumnLabels() const
 
 void OrganizerWidget::setupResizableColumns(QTableView *view)
 {
+    // Multi-row selection so the Delete action can remove several records at once.
+    view->setSelectionBehavior(QAbstractItemView::SelectRows);
+    view->setSelectionMode(QAbstractItemView::ExtendedSelection);
+
     QHeaderView *h = view->horizontalHeader();
     h->setSectionResizeMode(QHeaderView::Interactive);   // user-adjustable widths
     h->setStretchLastSection(false);
@@ -1635,20 +1638,46 @@ void OrganizerWidget::duplicateFromModelSelection(QTableView *view, OrganizerMod
     m_statusLabel->setText(tr("Entry duplicated."));
 }
 
+bool OrganizerWidget::confirmDeletion(int count)
+{
+    return QMessageBox::question(this, tr("Delete Records"),
+        tr("Delete %1 selected record%2? This cannot be undone.")
+            .arg(count).arg(count == 1 ? QString() : QStringLiteral("s")),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
+}
+
+// Collect the distinct entries for a view's selected rows (falling back to the
+// current row), removing each pointer only once.
+static QList<OrganizerEntry*> selectedEntries(QTableView *view, OrganizerModel *model)
+{
+    QList<OrganizerEntry*> out;
+    QSet<OrganizerEntry*> seen;
+    QModelIndexList rows = view->selectionModel() ? view->selectionModel()->selectedRows()
+                                                  : QModelIndexList{};
+    if (rows.isEmpty() && view->currentIndex().isValid())
+        rows << view->currentIndex();
+    for (const QModelIndex &idx : rows) {
+        OrganizerEntry *e = model->entryAt(idx.row());
+        if (e && !seen.contains(e)) { seen.insert(e); out << e; }
+    }
+    return out;
+}
+
 void OrganizerWidget::deleteFromModelSelection(QTableView *view, OrganizerModel *model)
 {
     if (!view || !model) return;
-    const QModelIndex idx = view->currentIndex();
-    if (!idx.isValid()) return;
+    const QList<OrganizerEntry*> selected = selectedEntries(view, model);
+    if (selected.isEmpty()) return;
+    if (!confirmDeletion(selected.size())) return;
 
-    OrganizerEntry *selected = model->entryAt(idx.row());
-    if (!selected) return;
-
-    if (!model->removeEntryAt(idx.row())) return;
-
-    removeFromSourceModels(selected);
-    refreshCalendarDayView();
-    m_statusLabel->setText(tr("Selected entry deleted."));
+    m_bulkOp = true;                 // one save at the end, not one per record
+    for (OrganizerEntry *e : selected)
+        removeFromSourceModels(e);   // by pointer, so row shifts don't matter
+    m_bulkOp = false;
+    refreshCalendarDayView();        // rebuilds the day view from m_calendarEntries
+    saveToStore();
+    m_statusLabel->setText(tr("Deleted %1 record(s).").arg(selected.size()));
+    qDeleteAll(selected);            // safe: all references cleared above
 }
 
 void OrganizerWidget::duplicateFromCalendarSelection()
@@ -1672,15 +1701,18 @@ void OrganizerWidget::duplicateFromCalendarSelection()
 
 void OrganizerWidget::deleteFromCalendarSelection()
 {
-    const QModelIndex idx = m_calendarDayView->currentIndex();
-    if (!idx.isValid()) return;
+    const QList<OrganizerEntry*> selected = selectedEntries(m_calendarDayView, m_calendarDayModel);
+    if (selected.isEmpty()) return;
+    if (!confirmDeletion(selected.size())) return;
 
-    OrganizerEntry *selected = m_calendarDayModel->entryAt(idx.row());
-    if (!selected) return;
-
-    removeFromSourceModels(selected);
+    m_bulkOp = true;
+    for (OrganizerEntry *e : selected)
+        removeFromSourceModels(e);
+    m_bulkOp = false;
     refreshCalendarDayView();
-    m_statusLabel->setText(tr("Calendar entry deleted."));
+    saveToStore();
+    m_statusLabel->setText(tr("Deleted %1 record(s).").arg(selected.size()));
+    qDeleteAll(selected);
 }
 
 bool OrganizerWidget::removeFromSourceModels(OrganizerEntry *entry)

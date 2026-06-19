@@ -95,6 +95,7 @@ private:
     void duplicateFromCalendarSelection();
     void deleteFromModelSelection(QTableView *view, OrganizerModel *model);
     void deleteFromCalendarSelection();
+    bool confirmDeletion(int count);   // confirm a (possibly multi-record) delete
     bool removeFromSourceModels(OrganizerEntry *entry);
     QString discoverSiboAgendaPath() const;
     bool pushMergedSiboToDevice(const QString &remoteAgendaPath,
@@ -148,6 +149,8 @@ private:
     // a profile being browsed offline). nullptr when nothing is selected.
     PdaProfile *m_currentProfile{nullptr};
     bool m_connected{false};   // a device is connected (enables sync/discovery)
+    bool m_syncing{false};     // a sync is in progress (guards re-entrancy)
+    bool m_bulkOp{false};      // a bulk op is running (suppresses per-change saves)
     SiboAgendaKind m_lastSiboAgendaKind{SiboAgendaKind::Unknown};
 
     // Identity key -> content fingerprint of each entry pushed at the last
