@@ -47,6 +47,7 @@ private slots:
     void onExportIcs();
     void onExportVcf();
     void onImportIcs();
+    void onImportVcf();
     void onCalendarDateChanged();
     void onDataFileChanged();   // user picked a different \DAT\*.DBF as the contacts store
 
@@ -69,6 +70,7 @@ private:
     // was never synced by this build. Read-only: never uploads. No-op offline.
     void refreshSelectedDataFileFromDevice();
     void updateContactDetail(int row);          // rebuild the stacked field/value panel
+    QStringList currentContactColumnLabels() const;   // header labels of the contacts table
     // Apply (and optionally persist) the selected Data file's field schema to the
     // contacts table so it shows the file's actual columns.
     void applyContactsSchema(const QStringList &labels, const QVector<quint8> &types, bool persist);
@@ -110,6 +112,7 @@ private:
     QPushButton  *m_exportIcsBtn;
     QPushButton  *m_exportVcfBtn;
     QPushButton  *m_importBtn;
+    QPushButton  *m_importVcfBtn;
     QComboBox    *m_calendarAddTypeCombo;
     QLabel       *m_statusLabel;
     QProgressBar *m_progress;

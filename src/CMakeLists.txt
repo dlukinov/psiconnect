@@ -21,11 +21,13 @@ set(SOURCES
     organizer/VCalExporter.cpp
     organizer/OrganizerModel.cpp
     organizer/OrganizerStore.cpp
+    organizer/VCardMapper.cpp
 
     # UI
     ui/MainWindow.cpp
     ui/ProfileDialog.cpp
     ui/EventEditorDialog.cpp
+    ui/VCardFieldMapDialog.cpp
     ui/DashboardWidget.cpp
     ui/DeviceInfoWidget.cpp
     ui/FileManagerWidget.cpp
@@ -62,10 +64,12 @@ set(HEADERS
     organizer/VCalExporter.h
     organizer/OrganizerModel.h
     organizer/OrganizerStore.h
+    organizer/VCardMapper.h
 
     ui/MainWindow.h
     ui/ProfileDialog.h
     ui/EventEditorDialog.h
+    ui/VCardFieldMapDialog.h
     ui/DashboardWidget.h
     ui/FileManagerWidget.h
     ui/OrganizerWidget.h

@@ -9,6 +9,8 @@
 #include "organizer/SiboParser.h"
 #include "organizer/EpocParser.h"
 #include "organizer/VCalExporter.h"
+#include "organizer/VCardMapper.h"
+#include "VCardFieldMapDialog.h"
 
 #include "rfsv.h"
 #include "rpcs.h"
@@ -19,6 +21,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QCalendarWidget>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QFileDialog>
 #include <QFormLayout>
@@ -142,18 +145,34 @@ static QString normalizedText(const QString &s)
     return s.simplified().toLower();
 }
 
+// Normalised name used to match contacts on import (last + first, falling back
+// to the display summary). Case/space-insensitive.
+static QString contactNameKey(const OrganizerEntry *e)
+{
+    if (!e) return QString();
+    const QString last = e->field(QStringLiteral("lastName")).toString();
+    const QString first = e->field(QStringLiteral("firstName")).toString();
+    QString name = (last + QLatin1Char(' ') + first).trimmed();
+    if (name.isEmpty()) name = e->summary();
+    return normalizedText(name);
+}
+
 static QString entryIdentityKey(const OrganizerEntry *e)
 {
     if (!e) return QStringLiteral("null");
 
     switch (e->type()) {
     case OrganizerEntry::Type::Contact: {
-        const QString first = normalizedText(e->field(QStringLiteral("firstName")).toString());
-        const QString last = normalizedText(e->field(QStringLiteral("lastName")).toString());
+        // Combine the name (last + first) into one token so a contact identifies
+        // the same way regardless of which slot the name landed in. The parser's
+        // role heuristic and the vCard importer can disagree about whether a bare
+        // "Name" column is the first or last name; keeping them in separate key
+        // fields made the same person look like two contacts and duplicated them
+        // on sync.
+        const QString name = contactNameKey(e);
         const QString phone = normalizedText(e->field(QStringLiteral("phone")).toString());
         const QString email = normalizedText(e->field(QStringLiteral("email")).toString());
-        return QStringLiteral("contact|%1|%2|%3|%4")
-            .arg(last, first, phone, email);
+        return QStringLiteral("contact|%1|%2|%3").arg(name, phone, email);
     }
     case OrganizerEntry::Type::Todo:
         return QStringLiteral("todo|%1|%2")
@@ -403,6 +422,24 @@ static bool mergeEntryLists(QWidget *parent,
         }
     }
 
+    // Safety net for contacts: collapse leftover same-identity duplicates to one.
+    // Same name+phone+email means the same person, so this also cleans up
+    // duplicates a previous bad sync may have pushed. (Not applied to events/
+    // to-dos, where two entries can legitimately share a summary+date key.)
+    {
+        QList<OrganizerEntry*> deduped;
+        QSet<QString> seenContacts;
+        for (OrganizerEntry *e : qAsConst(*mergedOut)) {
+            if (e->type() == OrganizerEntry::Type::Contact) {
+                const QString k = entryIdentityKey(e);
+                if (seenContacts.contains(k)) continue;
+                seenContacts.insert(k);
+            }
+            deduped.append(e);
+        }
+        *mergedOut = deduped;
+    }
+
     return true;
 }
 
@@ -428,11 +465,13 @@ void OrganizerWidget::setupUi()
     m_exportIcsBtn = new QPushButton(tr("Export .ics"), this);
     m_exportVcfBtn = new QPushButton(tr("Export .vcf"), this);
     m_importBtn    = new QPushButton(tr("Import .ics"), this);
+    m_importVcfBtn = new QPushButton(tr("Import .vcf"), this);
 
     globalToolbar->addWidget(m_syncBtn);
     globalToolbar->addWidget(m_exportIcsBtn);
     globalToolbar->addWidget(m_exportVcfBtn);
     globalToolbar->addWidget(m_importBtn);
+    globalToolbar->addWidget(m_importVcfBtn);
     globalToolbar->addStretch();
 
     m_tabs = new QTabWidget(this);
@@ -601,6 +640,7 @@ void OrganizerWidget::setupUi()
     connect(m_exportIcsBtn, &QPushButton::clicked, this, &OrganizerWidget::onExportIcs);
     connect(m_exportVcfBtn, &QPushButton::clicked, this, &OrganizerWidget::onExportVcf);
     connect(m_importBtn,    &QPushButton::clicked, this, &OrganizerWidget::onImportIcs);
+    connect(m_importVcfBtn, &QPushButton::clicked, this, &OrganizerWidget::onImportVcf);
 
     connect(contactsAddBtn, &QPushButton::clicked, this, [this]() {
         addEntryToModel(m_contactsModel, OrganizerEntry::Type::Contact, false);
@@ -1122,17 +1162,165 @@ void OrganizerWidget::onExportIcs()
         m_statusLabel->setText(tr("Exported to %1").arg(path));
 }
 
+QStringList OrganizerWidget::currentContactColumnLabels() const
+{
+    QStringList labels;
+    for (int c = 0; c < m_contactsModel->columnCount(); ++c)
+        labels << m_contactsModel->headerData(c, Qt::Horizontal).toString();
+    return labels;
+}
+
 void OrganizerWidget::onExportVcf()
 {
+    // Without a Data-file schema there are no columns to map (e.g. EPOC contacts);
+    // fall back to the legacy role-field export.
+    if (!m_contactsModel->hasDataColumns()) {
+        const QString path = QFileDialog::getSaveFileName(
+            this, tr("Export vCard"), {}, tr("vCard (*.vcf)"));
+        if (path.isEmpty()) return;
+        VCalExporter exp;
+        if (!exp.exportToVcf(m_contactsModel->entries(), path))
+            QMessageBox::warning(this, tr("Export Failed"), exp.errorString());
+        else
+            m_statusLabel->setText(tr("Exported to %1").arg(path));
+        return;
+    }
+
+    const QStringList labels = currentContactColumnLabels();
+    const QString key = QStringLiteral("vcard_map:") + m_selectedDataFile;
+    VCardMapper::Mapping map = m_store.isOpen()
+        ? VCardMapper::deserialize(m_store.setting(key)) : VCardMapper::Mapping{};
+    if (map.isEmpty()) map = VCardMapper::autoMap(labels);
+
+    VCardFieldMapDialog dlg(labels, map, /*importing=*/false, this);
+    if (dlg.exec() != QDialog::Accepted) return;
+    map = dlg.mapping();
+    if (m_store.isOpen()) m_store.setSetting(key, VCardMapper::serialize(map));
+
     const QString path = QFileDialog::getSaveFileName(
         this, tr("Export vCard"), {}, tr("vCard (*.vcf)"));
     if (path.isEmpty()) return;
 
-    VCalExporter exp;
-    if (!exp.exportToVcf(m_contactsModel->entries(), path))
-        QMessageBox::warning(this, tr("Export Failed"), exp.errorString());
+    QString err;
+    if (!VCardMapper::exportVcf(m_contactsModel->entries(), map, path, &err))
+        QMessageBox::warning(this, tr("Export Failed"), err);
     else
-        m_statusLabel->setText(tr("Exported to %1").arg(path));
+        m_statusLabel->setText(tr("Exported contacts to %1").arg(path));
+}
+
+void OrganizerWidget::onImportVcf()
+{
+    if (!m_contactsModel->hasDataColumns()) {
+        QMessageBox::information(this, tr("Import vCard"),
+            tr("Select a Data file and sync once first, so the contact fields are "
+               "known and imported records can be mapped to them."));
+        return;
+    }
+
+    const QString path = QFileDialog::getOpenFileName(
+        this, tr("Import vCard"), {}, tr("vCard (*.vcf)"));
+    if (path.isEmpty()) return;
+
+    const QStringList labels = currentContactColumnLabels();
+    const QString key = QStringLiteral("vcard_map:") + m_selectedDataFile;
+    VCardMapper::Mapping map = m_store.isOpen()
+        ? VCardMapper::deserialize(m_store.setting(key)) : VCardMapper::Mapping{};
+    if (map.isEmpty()) map = VCardMapper::autoMap(labels);
+
+    VCardFieldMapDialog dlg(labels, map, /*importing=*/true, this);
+    if (dlg.exec() != QDialog::Accepted) return;
+    map = dlg.mapping();
+    if (m_store.isOpen()) m_store.setSetting(key, VCardMapper::serialize(map));
+
+    QString err;
+    const QList<OrganizerEntry*> imported =
+        VCardMapper::importVcf(path, map, m_contactsModel->columnCount(), &err);
+    if (imported.isEmpty()) {
+        m_statusLabel->setText(err.isEmpty() ? tr("No contacts found in %1").arg(path) : err);
+        if (!err.isEmpty()) QMessageBox::warning(this, tr("Import Failed"), err);
+        return;
+    }
+
+    // Detect duplicates by name and ask the user which copy to keep. A
+    // per-conflict prompt offers "Apply to all remaining" so they need only
+    // decide once if every conflict resolves the same way.
+    QList<OrganizerEntry*> current = m_contactsModel->entries();
+    QHash<QString, int> indexByName;
+    for (int i = 0; i < current.size(); ++i)
+        indexByName.insert(contactNameKey(current.at(i)), i);
+
+    auto contactDesc = [](const OrganizerEntry *e) {
+        QStringList p;
+        if (!e->summary().isEmpty()) p << e->summary();
+        const QString phone = e->field(QStringLiteral("phone")).toString();
+        const QString email = e->field(QStringLiteral("email")).toString();
+        if (!phone.isEmpty()) p << phone;
+        if (!email.isEmpty()) p << email;
+        return p.join(QStringLiteral(" · "));
+    };
+
+    int globalUseImported = -1;   // -1 ask, 0 keep existing, 1 use imported
+    bool cancelled = false;
+    struct Resolution { OrganizerEntry *imp; int existingIdx; bool useImported; };
+    QList<Resolution> resolutions;
+
+    for (OrganizerEntry *imp : imported) {
+        const int existingIdx = indexByName.value(contactNameKey(imp), -1);
+        if (existingIdx < 0) {                       // no clash: a new contact
+            resolutions.append({imp, -1, true});
+            continue;
+        }
+        bool useImported;
+        if (globalUseImported >= 0) {
+            useImported = (globalUseImported == 1);
+        } else {
+            QMessageBox box(this);
+            box.setIcon(QMessageBox::Question);
+            box.setWindowTitle(tr("Contact already exists"));
+            box.setText(tr("A contact named \"%1\" already exists.").arg(imp->summary()));
+            box.setInformativeText(tr("Existing: %1\nImported: %2\n\nWhich do you want to keep?")
+                                       .arg(contactDesc(current.at(existingIdx)), contactDesc(imp)));
+            auto *keepBtn = box.addButton(tr("Keep Existing"), QMessageBox::NoRole);
+            auto *useBtn = box.addButton(tr("Use Imported"), QMessageBox::YesRole);
+            box.addButton(QMessageBox::Cancel);
+            auto *applyAll = new QCheckBox(tr("Apply to all remaining conflicts"), &box);
+            box.setCheckBox(applyAll);
+            box.exec();
+            if (box.clickedButton() == box.button(QMessageBox::Cancel)) { cancelled = true; break; }
+            useImported = (box.clickedButton() == useBtn);
+            Q_UNUSED(keepBtn);
+            if (applyAll->isChecked()) globalUseImported = useImported ? 1 : 0;
+        }
+        resolutions.append({imp, existingIdx, useImported});
+    }
+
+    if (cancelled) {
+        qDeleteAll(imported);   // none were placed into the model yet
+        m_statusLabel->setText(tr("vCard import cancelled."));
+        return;
+    }
+
+    int added = 0, replaced = 0, kept = 0;
+    QList<OrganizerEntry*> toDelete;
+    for (const Resolution &r : resolutions) {
+        if (r.existingIdx < 0) {
+            current.append(r.imp);
+            ++added;
+        } else if (r.useImported) {
+            toDelete << current.at(r.existingIdx);   // discard the replaced original
+            current[r.existingIdx] = r.imp;
+            ++replaced;
+        } else {
+            toDelete << r.imp;                       // discard the imported copy
+            ++kept;
+        }
+    }
+
+    m_contactsModel->setEntries(current);
+    qDeleteAll(toDelete);   // safe: contacts are referenced only by this model
+    saveToStore();
+    m_statusLabel->setText(tr("Imported: %1 new, %2 replaced, %3 kept existing. Press Sync.")
+                               .arg(added).arg(replaced).arg(kept));
 }
 
 void OrganizerWidget::onImportIcs()
