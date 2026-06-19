@@ -1,6 +1,7 @@
 #include "EventEditorDialog.h"
 #include "organizer/OrganizerEntry.h"
 #include "organizer/SiboParser.h"
+#include "DateTimePickerDialog.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -14,11 +15,28 @@
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QSpinBox>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 namespace {
 // Recurrence combo index <-> SIBO repeat type (0=daily,1=weekly,2=monthly,4=annual).
 enum { RepNone = 0, RepDaily, RepWeekly, RepMonthly, RepYearly };
+
+// A small "open calendar picker" button bound to a date/time edit. Keeps direct
+// keyboard entry in the field while offering a visual picker. `withTime` adds a
+// time spinner (for QDateTimeEdit fields); date-only fields pass false.
+QToolButton *makePickerButton(QDateTimeEdit *edit, bool withTime)
+{
+    auto *btn = new QToolButton(edit->parentWidget());
+    btn->setText(QStringLiteral("\xF0\x9F\x93\x85"));   // 📅
+    btn->setToolTip(QObject::tr("Pick from calendar…"));
+    QObject::connect(btn, &QToolButton::clicked, btn, [edit, withTime]() {
+        QDateTime dt = edit->dateTime();
+        if (DateTimePickerDialog::pick(edit->window(), withTime, dt))
+            edit->setDateTime(dt);
+    });
+    return btn;
+}
 
 int comboToRepeatType(int idx)
 {
@@ -70,10 +88,13 @@ void EventEditorDialog::buildUi()
         m_dueEnabled = new QCheckBox(tr("Due"), this);
         m_due = new QDateEdit(this);
         m_due->setCalendarPopup(true);
+        auto *duePick = makePickerButton(m_due, /*withTime=*/false);
         dueRow->addWidget(m_dueEnabled);
         dueRow->addWidget(m_due, 1);
+        dueRow->addWidget(duePick);
         form->addRow(tr("Due date:"), dueRow);
         connect(m_dueEnabled, &QCheckBox::toggled, m_due, &QWidget::setEnabled);
+        connect(m_dueEnabled, &QCheckBox::toggled, duePick, &QWidget::setEnabled);
 
         m_priority = new QSpinBox(this);
         m_priority->setRange(1, 9);
@@ -99,13 +120,22 @@ void EventEditorDialog::buildUi()
         m_start = new QDateTimeEdit(this);
         m_start->setCalendarPopup(true);
         m_start->setDisplayFormat(QStringLiteral("yyyy-MM-dd HH:mm"));
-        form->addRow(m_isAnniversary ? tr("Date:") : tr("Start:"), m_start);
+        auto *startRow = new QHBoxLayout;
+        startRow->addWidget(m_start, 1);
+        startRow->addWidget(makePickerButton(m_start, /*withTime=*/true));
+        form->addRow(m_isAnniversary ? tr("Date:") : tr("Start:"), startRow);
 
         if (!m_isAnniversary) {
             m_end = new QDateTimeEdit(this);
             m_end->setCalendarPopup(true);
             m_end->setDisplayFormat(QStringLiteral("yyyy-MM-dd HH:mm"));
-            form->addRow(tr("End:"), m_end);
+            auto *endRow = new QHBoxLayout;
+            endRow->addWidget(m_end, 1);
+            auto *endPick = makePickerButton(m_end, /*withTime=*/true);
+            endRow->addWidget(endPick);
+            form->addRow(tr("End:"), endRow);
+            connect(m_allDay, &QCheckBox::toggled, endPick,
+                    [endPick](bool on) { endPick->setEnabled(!on); });
             connect(m_allDay, &QCheckBox::toggled, this, [this](bool on) {
                 m_end->setEnabled(!on);
                 m_start->setDisplayFormat(on ? QStringLiteral("yyyy-MM-dd")
@@ -149,8 +179,10 @@ void EventEditorDialog::buildUi()
     m_untilEnabled = new QCheckBox(tr("until"), repBox);
     m_until = new QDateEdit(repBox);
     m_until->setCalendarPopup(true);
+    auto *untilPick = makePickerButton(m_until, /*withTime=*/false);
     repTop->addWidget(m_untilEnabled);
     repTop->addWidget(m_until, 1);
+    repTop->addWidget(untilPick);
     repLayout->addLayout(repTop);
 
     auto *weekRow = new QHBoxLayout;
@@ -165,18 +197,22 @@ void EventEditorDialog::buildUi()
     repLayout->addLayout(weekRow);
     root->addWidget(repBox);
 
-    auto updateRepeatEnabled = [this]() {
+    auto updateRepeatEnabled = [this, untilPick]() {
         const int type = comboToRepeatType(m_repeatType->currentIndex());
         const bool on = type >= 0;
         m_interval->setEnabled(on);
         m_untilEnabled->setEnabled(on);
         m_until->setEnabled(on && m_untilEnabled->isChecked());
+        untilPick->setEnabled(on && m_untilEnabled->isChecked());
         for (QCheckBox *cb : m_weekdays) cb->setEnabled(on && type == 1);
     };
     connect(m_repeatType, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, [updateRepeatEnabled](int) { updateRepeatEnabled(); });
-    connect(m_untilEnabled, &QCheckBox::toggled, this,
-            [this](bool on) { m_until->setEnabled(on && comboToRepeatType(m_repeatType->currentIndex()) >= 0); });
+    connect(m_untilEnabled, &QCheckBox::toggled, this, [this, untilPick](bool on) {
+        const bool active = on && comboToRepeatType(m_repeatType->currentIndex()) >= 0;
+        m_until->setEnabled(active);
+        untilPick->setEnabled(active);
+    });
 
     // ── Alarm ───────────────────────────────────────────────────────────────
     auto *alarmBox = new QGroupBox(tr("Alarm"), this);

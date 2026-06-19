@@ -31,6 +31,9 @@ set(SOURCES
     ui/VCardFieldMapDialog.cpp
     ui/TodoListsDialog.cpp
     ui/ImportEncodingDialog.cpp
+    ui/DateTimePickerDialog.cpp
+    ui/EventCalendarWidget.cpp
+    ui/CalendarPanel.cpp
     ui/DashboardWidget.cpp
     ui/DeviceInfoWidget.cpp
     ui/FileManagerWidget.cpp
@@ -76,6 +79,9 @@ set(HEADERS
     ui/VCardFieldMapDialog.h
     ui/TodoListsDialog.h
     ui/ImportEncodingDialog.h
+    ui/DateTimePickerDialog.h
+    ui/EventCalendarWidget.h
+    ui/CalendarPanel.h
     ui/DashboardWidget.h
     ui/FileManagerWidget.h
     ui/OrganizerWidget.h

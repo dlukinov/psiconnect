@@ -27,6 +27,7 @@ class QFormLayout;
 QT_END_NAMESPACE
 
 class OrganizerModel;
+class CalendarPanel;
 
 /**
  * Organizer page: sync, view, and edit Psion organizer data.
@@ -64,6 +65,7 @@ private:
 
     void setupUi();
     void refreshCalendarDayView();
+    void recomputeCalendarFlags();   // mark which days carry which kinds of entries
     void loadFromStore();   // open the active profile's db and populate the models
     void saveToStore();     // persist the models + sync snapshot to the active profile's db
     void editEntry(OrganizerEntry *entry);   // open the full editor dialog
@@ -128,7 +130,7 @@ private:
     bool          m_restoringColumns{false};      // guard: don't persist while restoring
     QTableView   *m_appointmentsView;
     QTableView   *m_todosView;
-    QCalendarWidget *m_calendarWidget;
+    CalendarPanel *m_calendarPanel;
     QTableView   *m_calendarDayView;
     QPushButton  *m_syncBtn;
     QPushButton  *m_exportIcsBtn;

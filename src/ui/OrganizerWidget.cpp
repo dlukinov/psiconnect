@@ -14,6 +14,8 @@
 #include "VCardFieldMapDialog.h"
 #include "TodoListsDialog.h"
 #include "ImportEncodingDialog.h"
+#include "CalendarPanel.h"
+#include "EventCalendarWidget.h"
 
 #include "rfsv.h"
 #include "rpcs.h"
@@ -659,15 +661,19 @@ void OrganizerWidget::setupUi()
     calendarToolbar->addWidget(calendarDuplicateBtn);
     calendarToolbar->addStretch();
 
-    m_calendarWidget = new QCalendarWidget(calendarPage);
+    m_calendarPanel = new CalendarPanel(calendarPage);
     m_calendarDayView = new QTableView(calendarPage);
     m_calendarDayView->setModel(m_calendarDayModel);
     setupResizableColumns(m_calendarDayView);
     m_calendarDayView->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_calendarDayView->setEditTriggers(QAbstractItemView::NoEditTriggers); // double-click opens the editor
+    auto *calSplit = new QSplitter(Qt::Vertical, calendarPage);
+    calSplit->addWidget(m_calendarPanel);
+    calSplit->addWidget(m_calendarDayView);
+    calSplit->setStretchFactor(0, 3);
+    calSplit->setStretchFactor(1, 1);
     calendarLayout->addLayout(calendarToolbar);
-    calendarLayout->addWidget(m_calendarWidget);
-    calendarLayout->addWidget(m_calendarDayView, 1);
+    calendarLayout->addWidget(calSplit, 1);
     m_tabs->addTab(calendarPage, tr("Calendar"));
 
     m_statusLabel = new QLabel(this);
@@ -732,8 +738,19 @@ void OrganizerWidget::setupUi()
         duplicateFromCalendarSelection();
     });
 
-    connect(m_calendarWidget, &QCalendarWidget::selectionChanged,
+    connect(m_calendarPanel, &CalendarPanel::dateClicked,
             this, &OrganizerWidget::onCalendarDateChanged);
+    connect(m_calendarPanel, &CalendarPanel::rangeChanged,
+            this, &OrganizerWidget::recomputeCalendarFlags);
+    // Double-clicking a day adds a new entry (of the selected type) on that date.
+    connect(m_calendarPanel, &CalendarPanel::dateActivated, this, [this](const QDate &) {
+        const OrganizerEntry::Type type = static_cast<OrganizerEntry::Type>(
+            m_calendarAddTypeCombo->currentData().toInt());
+        if (type == OrganizerEntry::Type::Todo)
+            addEntryToModel(m_todosModel, OrganizerEntry::Type::Todo, false);
+        else
+            addEntryToModel(m_appointmentsModel, type, true);
+    });
 
     // Double-clicking an event/to-do opens the full editor dialog.
     connect(m_appointmentsView, &QTableView::doubleClicked, this,
@@ -1667,8 +1684,8 @@ OrganizerEntry *OrganizerWidget::createDefaultEntry(OrganizerEntry::Type type, c
 void OrganizerWidget::addEntryToModel(OrganizerModel *model, OrganizerEntry::Type type, bool useCalendarDate)
 {
     if (!model) return;
-    const QDate day = (useCalendarDate && m_calendarWidget)
-                          ? m_calendarWidget->selectedDate()
+    const QDate day = (useCalendarDate && m_calendarPanel)
+                          ? m_calendarPanel->selectedDate()
                           : QDate();
     OrganizerEntry *entry = createDefaultEntry(type, day);
     if (!entry) return;
@@ -1888,13 +1905,39 @@ static bool entryOccursOn(const OrganizerEntry *e, const QDate &date)
 
 void OrganizerWidget::refreshCalendarDayView()
 {
-    const QDate selectedDate = m_calendarWidget->selectedDate();
+    const QDate selectedDate = m_calendarPanel->selectedDate();
     QList<OrganizerEntry*> dayEntries;
     for (auto *entry : m_calendarEntries) {
         if (entryOccursOn(entry, selectedDate))
             dayEntries.append(entry);
     }
     m_calendarDayModel->setEntries(dayEntries);
+    recomputeCalendarFlags();
+}
+
+void OrganizerWidget::recomputeCalendarFlags()
+{
+    if (!m_calendarPanel) return;
+    const QDate from = m_calendarPanel->rangeStart();
+    const QDate to   = m_calendarPanel->rangeEnd();
+    const quint8 all = EventCalendarWidget::Appointment
+                     | EventCalendarWidget::Todo
+                     | EventCalendarWidget::Anniversary;
+    QMap<QDate, quint8> flags;
+    for (QDate d = from; d <= to; d = d.addDays(1)) {
+        quint8 f = 0;
+        for (auto *e : m_calendarEntries) {
+            if (!entryOccursOn(e, d)) continue;
+            switch (e->type()) {
+            case OrganizerEntry::Type::Todo:        f |= EventCalendarWidget::Todo; break;
+            case OrganizerEntry::Type::Anniversary: f |= EventCalendarWidget::Anniversary; break;
+            default:                                f |= EventCalendarWidget::Appointment; break;
+            }
+            if (f == all) break;
+        }
+        if (f) flags.insert(d, f);
+    }
+    m_calendarPanel->setEventFlags(flags);
 }
 
 QString OrganizerWidget::discoverSiboAgendaPath() const
