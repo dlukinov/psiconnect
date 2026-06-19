@@ -28,6 +28,7 @@ set(SOURCES
     ui/ProfileDialog.cpp
     ui/EventEditorDialog.cpp
     ui/VCardFieldMapDialog.cpp
+    ui/TodoListsDialog.cpp
     ui/DashboardWidget.cpp
     ui/DeviceInfoWidget.cpp
     ui/FileManagerWidget.cpp
@@ -70,6 +71,7 @@ set(HEADERS
     ui/ProfileDialog.h
     ui/EventEditorDialog.h
     ui/VCardFieldMapDialog.h
+    ui/TodoListsDialog.h
     ui/DashboardWidget.h
     ui/FileManagerWidget.h
     ui/OrganizerWidget.h

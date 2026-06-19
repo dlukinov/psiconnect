@@ -1070,11 +1070,47 @@ bool SiboParser::writeContacts(const QString &filePath,
     return true;
 }
 
+// Overwrite the name (cstr at data offset 2) of a 42-byte type-9 to-do list
+// record in place. The name shares the 2..18 region with the code repeat at
+// offset 19, so it is capped at 16 characters.
+static void patchTodoListName(QByteArray &data, const QString &name)
+{
+    if (data.size() < 19) return;
+    for (int i = 2; i <= 18; ++i) data[i] = '\0';
+    const QByteArray n = name.toLatin1().left(16);
+    for (int i = 0; i < n.size(); ++i) data[2 + i] = n[i];
+}
+
+// 42-byte type-9 to-do list definition for @p code/@p name, based on an existing
+// list's bytes when available (preserving its default settings) or sane defaults.
+static QByteArray buildTodoListRecord(const QByteArray &templateData, quint8 code,
+                                      const QString &name)
+{
+    QByteArray d = templateData;
+    if (d.size() != 42) { d = QByteArray(42, '\0'); d[21] = 0x0A; }  // display in views
+    d[0] = static_cast<char>(0xFF);
+    d[1] = static_cast<char>(code);
+    d[19] = static_cast<char>(code);
+    patchTodoListName(d, name);
+    return d;
+}
+
+// Type-11 descriptive record: marker $6C, count, then the list codes in order.
+static QByteArray buildTodoListOrderRecord(const QList<quint8> &codes)
+{
+    QByteArray d;
+    d.append(static_cast<char>(0x6C));
+    d.append(static_cast<char>(codes.size()));
+    for (quint8 c : codes) d.append(static_cast<char>(c));
+    return d;
+}
+
 bool SiboParser::writeAgenda(const QString &filePath,
                              const QList<OrganizerEntry*> &appointments,
                              const QList<OrganizerEntry*> &todos,
                              AgendaVariant variant,
-                             const QString &templatePath)
+                             const QString &templatePath,
+                             const QMap<quint8, QString> &todoLists)
 {
     m_errorString.clear();
 
@@ -1121,25 +1157,61 @@ bool SiboParser::writeAgenda(const QString &filePath,
 
     // Walk the template: copy system records through, and capture the first
     // to-do list's internal code so regenerated to-dos attach to a real list.
+    // When the caller supplies a desired to-do list set, reconcile the type-9
+    // list definitions (rename existing, drop removed) and rewrite the type-11
+    // display-order record; new lists are appended afterwards.
     quint8 todoListCode = 0;
     bool haveTodoList = false;
+    const bool manageLists = (variant != AgendaVariant::Series3t && !todoLists.isEmpty());
+    QByteArray listTemplate;        // an existing type-9 record's bytes (for new lists)
+    QList<quint8> emittedListCodes; // in template order
     for (int pos = headerSize; pos + 2 <= templateData.size();) {
         const quint16 recHeader = readLe16(templateData, pos);
         const quint8 recType = static_cast<quint8>((recHeader >> 12) & 0x0F);
         const int recLen = recHeader & 0x0FFF;
         if (pos + 2 + recLen > templateData.size()) break;
+        const int dataStart = pos + 2;
 
-        if (variant != AgendaVariant::Series3t
-            && recType == 9 && recLen >= 2 && !haveTodoList) {
-            // Type 9 to-do list definition, offset 1: internal list code.
-            todoListCode = static_cast<quint8>(templateData.at(pos + 2 + 1));
-            haveTodoList = true;
+        if (variant != AgendaVariant::Series3t && recType == 9 && recLen >= 2
+            && static_cast<quint8>(templateData.at(dataStart)) == 0xFF) {
+            const quint8 code = static_cast<quint8>(templateData.at(dataStart + 1));
+            if (listTemplate.isEmpty()) listTemplate = templateData.mid(dataStart, recLen);
+            if (!haveTodoList) { todoListCode = code; haveTodoList = true; }
+            if (manageLists) {
+                // Keep every existing list (renaming the ones we know) so to-dos
+                // referencing a list are never orphaned; deletion isn't supported.
+                QByteArray d = templateData.mid(dataStart, recLen);
+                if (todoLists.contains(code))
+                    patchTodoListName(d, todoLists.value(code));
+                appendRecord(out, 9, d);
+                emittedListCodes.append(code);
+                pos += 2 + recLen;
+                continue;
+            }
+        }
+
+        // The type-11 display-order record is rewritten when managing lists.
+        if (manageLists && recType == 11 && recLen >= 1
+            && static_cast<quint8>(templateData.at(dataStart)) == 0x6C) {
+            pos += 2 + recLen;
+            continue;
         }
 
         if (recType != 0 && !isEntryType(recType))
             out.append(templateData.mid(pos, 2 + recLen));
 
         pos += 2 + recLen;
+    }
+
+    if (manageLists) {
+        // Append any newly-created lists, then the rewritten display order.
+        for (auto it = todoLists.constBegin(); it != todoLists.constEnd(); ++it) {
+            if (emittedListCodes.contains(it.key())) continue;
+            appendRecord(out, 9, buildTodoListRecord(listTemplate, it.key(), it.value()));
+            emittedListCodes.append(it.key());
+        }
+        appendRecord(out, 11, buildTodoListOrderRecord(emittedListCodes));
+        if (!emittedListCodes.isEmpty()) { todoListCode = emittedListCodes.first(); haveTodoList = true; }
     }
 
     if (variant == AgendaVariant::Series3t) {
@@ -1321,7 +1393,9 @@ bool SiboParser::writeAgenda(const QString &filePath,
                                          | ((priority - 1) & 0x0F))); // offset 9
             appendLe32(rec, manualOrder);                  // offset 10: manual order
             manualOrder += 100;
-            rec.append('\0');                              // offset 14: text style
+            const quint8 todoStyle = static_cast<quint8>(
+                entry->field(QStringLiteral("siboStyle")).toUInt() & 0xFF);
+            rec.append(static_cast<char>(todoStyle));      // offset 14: text style
             rec.append(writeQStr(entry->summary()));       // offset 15: text
             rec.append(alarmRaw);
             rec.append(memoRaw);

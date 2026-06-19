@@ -85,7 +85,8 @@ public:
                      const QList<OrganizerEntry*> &appointments,
                      const QList<OrganizerEntry*> &todos,
                      AgendaVariant variant,
-                     const QString &templatePath);
+                     const QString &templatePath,
+                     const QMap<quint8, QString> &todoLists = {});
 
     QString errorString() const;
     AgendaVariant detectedAgendaVariant() const;

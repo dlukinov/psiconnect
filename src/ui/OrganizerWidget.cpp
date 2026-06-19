@@ -11,6 +11,7 @@
 #include "organizer/VCalExporter.h"
 #include "organizer/VCardMapper.h"
 #include "VCardFieldMapDialog.h"
+#include "TodoListsDialog.h"
 
 #include "rfsv.h"
 #include "rpcs.h"
@@ -23,6 +24,8 @@
 #include <QCalendarWidget>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -583,10 +586,13 @@ void OrganizerWidget::setupUi()
     auto *todosAddBtn = new QPushButton(tr("Add"), todosPage);
     auto *todosDeleteBtn = new QPushButton(tr("Delete"), todosPage);
     auto *todosDuplicateBtn = new QPushButton(tr("Duplicate"), todosPage);
+    auto *todosListsBtn = new QPushButton(tr("Lists…"), todosPage);
     todosToolbar->addWidget(todosAddBtn);
     todosToolbar->addWidget(todosDeleteBtn);
     todosToolbar->addWidget(todosDuplicateBtn);
+    todosToolbar->addWidget(todosListsBtn);
     todosToolbar->addStretch();
+    connect(todosListsBtn, &QPushButton::clicked, this, &OrganizerWidget::onManageTodoLists);
 
     m_todosView = new QTableView(todosPage);
     m_todosView->setModel(m_todosModel);
@@ -1049,11 +1055,19 @@ void OrganizerWidget::onSyncOrganizer()
                 default:
                     break;
                 }
-                if (!parser.todoLists().isEmpty()) {
-                    m_todoListNames = parser.todoLists();
+                // Merge the device's lists in: keep app-side names (so renames and
+                // newly-created lists survive) and add any list new on the device.
+                const QMap<quint8, QString> deviceLists = parser.todoLists();
+                bool listsChanged = false;
+                for (auto it = deviceLists.constBegin(); it != deviceLists.constEnd(); ++it) {
+                    if (!m_todoListNames.contains(it.key())) {
+                        m_todoListNames.insert(it.key(), it.value());
+                        listsChanged = true;
+                    }
+                }
+                if (listsChanged)
                     m_store.setSetting(QStringLiteral("todo_lists"),
                                        serializeTodoLists(m_todoListNames));
-                }
             } else if (!parser.dataSchema().isEmpty()) {
                 deviceDataSchema = parser.dataSchema();   // the contacts Data file's columns
             }
@@ -1391,6 +1405,28 @@ void OrganizerWidget::onImportIcs()
            "(Full two-way sync coming in a future release.)"));
 }
 
+void OrganizerWidget::onManageTodoLists()
+{
+    TodoListsDialog dlg(m_todoListNames, this);
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    m_todoListNames = dlg.lists();
+    if (m_store.isOpen())
+        m_store.setSetting(QStringLiteral("todo_lists"), serializeTodoLists(m_todoListNames));
+
+    // Refresh each to-do's display name so renames show immediately; the agenda
+    // type-9 records are reconciled on the next sync.
+    for (OrganizerEntry *e : m_todosModel->entries()) {
+        const int code = e->field(QStringLiteral("siboTodoListCode")).toInt();
+        if (m_todoListNames.contains(static_cast<quint8>(code)))
+            e->setField(QStringLiteral("todoListName"),
+                        m_todoListNames.value(static_cast<quint8>(code)));
+    }
+    m_todosModel->refresh();
+    saveToStore();
+    m_statusLabel->setText(tr("To-do lists updated. Sync to write them to the device."));
+}
+
 void OrganizerWidget::onCalendarDateChanged()
 {
     refreshCalendarDayView();
@@ -1448,14 +1484,28 @@ void OrganizerWidget::addEntryToModel(OrganizerModel *model, OrganizerEntry::Typ
     OrganizerEntry *entry = createDefaultEntry(type, day);
     if (!entry) return;
 
+    // Edit the new entry first; only keep it if the user confirms (Cancel
+    // discards it rather than leaving a blank record in the table).
+    bool accepted = false;
+    if (type == OrganizerEntry::Type::Contact) {
+        accepted = editContactRecord(entry);
+    } else {
+        EventEditorDialog dlg(entry, m_todoListNames, this);
+        accepted = (dlg.exec() == QDialog::Accepted);
+    }
+    if (!accepted) {
+        delete entry;
+        return;
+    }
+
     model->addEntry(entry);
 
     if (model == m_appointmentsModel || model == m_todosModel) {
         m_calendarEntries.append(entry);
         refreshCalendarDayView();
     }
-
-    m_statusLabel->setText(tr("Entry added. Double-click cells to edit."));
+    saveToStore();
+    m_statusLabel->setText(tr("Entry added."));
 }
 
 void OrganizerWidget::duplicateFromModelSelection(QTableView *view, OrganizerModel *model)
@@ -1808,30 +1858,18 @@ protected:
     }
     std::function<void()> m_cb;
 };
-} // namespace
 
-void OrganizerWidget::updateContactDetail(int row)
+// Build the stacked per-field editor for `model` row `row` into `form`, adapting
+// each control to the field's DBF type (text / integer / decimal) and grouping
+// unlabelled qstr runs into one multi-line box. Edits commit via `commit`.
+// Shared by the contacts detail panel and the add-contact dialog.
+void populateContactForm(QFormLayout *form, OrganizerModel *model, int row,
+                         std::function<void(int, int, const QVariant&)> commit)
 {
-    if (!m_contactDetailForm) return;
-
-    // Rebuild the stacked per-field editor for the selected record, adapting each
-    // control to the field's DBF type (text / integer / decimal). Mirrors the
-    // model's columns, so it works for both schema-adaptive and fixed views.
-    while (m_contactDetailForm->rowCount() > 0)
-        m_contactDetailForm->removeRow(0);
-
-    if (row < 0 || row >= m_contactsModel->rowCount())
+    while (form->rowCount() > 0)
+        form->removeRow(0);
+    if (!model || row < 0 || row >= model->rowCount())
         return;
-
-    OrganizerModel *model = m_contactsModel;
-
-    // Commit an edited value back through the model without triggering a rebuild
-    // of the very panel being edited.
-    auto commit = [this, model](int r, int col, const QVariant &v) {
-        m_suppressDetailRebuild = true;
-        model->setData(model->index(r, col), v, Qt::EditRole);
-        m_suppressDetailRebuild = false;
-    };
 
     const int cols = model->columnCount();
     for (int c = 0; c < cols; ) {
@@ -1839,8 +1877,7 @@ void OrganizerWidget::updateContactDetail(int row)
         const QModelIndex idx = model->index(row, c);
 
         // Psion Data "multi-line field": a labelled qstr field followed by one or
-        // more *unlabelled* qstr fields is shown as a single multi-line box, one
-        // physical field per line. Detect such a run here (schema-driven only).
+        // more *unlabelled* qstr fields is shown as a single multi-line box.
         if (model->hasDataColumns() && model->columnType(c) == 3) {
             QVector<int> group{ c };
             int n = c + 1;
@@ -1859,8 +1896,6 @@ void OrganizerWidget::updateContactDetail(int row)
                 auto *committer = new FocusOutCommitter([commit, edit, group, row]() {
                     const QStringList ls = edit->toPlainText().split(QLatin1Char('\n'));
                     for (int i = 0; i < group.size(); ++i) {
-                        // One line per field; any overflow lines fold into the last
-                        // field so no text is lost (each field is capped at 254).
                         QString v = (i < ls.size()) ? ls.at(i) : QString();
                         if (i == group.size() - 1 && ls.size() > group.size())
                             v = QStringList(ls.mid(i)).join(QLatin1Char(' '));
@@ -1868,13 +1903,12 @@ void OrganizerWidget::updateContactDetail(int row)
                     }
                 }, edit);
                 edit->installEventFilter(committer);
-                m_contactDetailForm->addRow(caption + QLatin1Char(':'), edit);
+                form->addRow(caption + QLatin1Char(':'), edit);
                 c = n;
                 continue;
             }
         }
 
-        // Single field: control adapts to the field's type.
         const QVariant value = model->data(idx, Qt::EditRole);
         QWidget *editor = nullptr;
         switch (model->columnType(c)) {
@@ -1885,8 +1919,8 @@ void OrganizerWidget::updateContactDetail(int row)
                            model->columnType(c) == 0 ? 65535 : 2147483647);
             spin->setValue(value.toInt());
             const int col = c;
-            connect(spin, &QSpinBox::editingFinished, this,
-                    [commit, row, col, spin]() { commit(row, col, spin->value()); });
+            QObject::connect(spin, &QSpinBox::editingFinished,
+                             [commit, row, col, spin]() { commit(row, col, spin->value()); });
             editor = spin;
             break;
         }
@@ -1896,26 +1930,95 @@ void OrganizerWidget::updateContactDetail(int row)
             spin->setRange(-1e12, 1e12);
             spin->setValue(value.toDouble());
             const int col = c;
-            connect(spin, &QDoubleSpinBox::editingFinished, this,
-                    [commit, row, col, spin]() { commit(row, col, spin->value()); });
+            QObject::connect(spin, &QDoubleSpinBox::editingFinished,
+                             [commit, row, col, spin]() { commit(row, col, spin->value()); });
             editor = spin;
             break;
         }
         default: {  // qstr (text)
             auto *line = new QLineEdit(value.toString());
-            // A DBF qstr field is at most 254 characters (1-byte length prefix);
-            // cap the editor so the value matches what is written to the device.
-            line->setMaxLength(254);
+            line->setMaxLength(254);   // DBF qstr field limit (1-byte length prefix)
             const int col = c;
-            connect(line, &QLineEdit::editingFinished, this,
-                    [commit, row, col, line]() { commit(row, col, line->text()); });
+            QObject::connect(line, &QLineEdit::editingFinished,
+                             [commit, row, col, line]() { commit(row, col, line->text()); });
             editor = line;
             break;
         }
         }
-        m_contactDetailForm->addRow(caption + QLatin1Char(':'), editor);
+        form->addRow(caption + QLatin1Char(':'), editor);
         ++c;
     }
+}
+} // namespace
+
+void OrganizerWidget::updateContactDetail(int row)
+{
+    if (!m_contactDetailForm) return;
+    // Commit edits back through the model without rebuilding the very panel
+    // being edited.
+    populateContactForm(m_contactDetailForm, m_contactsModel, row,
+        [this](int r, int col, const QVariant &v) {
+            m_suppressDetailRebuild = true;
+            m_contactsModel->setData(m_contactsModel->index(r, col), v, Qt::EditRole);
+            m_suppressDetailRebuild = false;
+        });
+}
+
+bool OrganizerWidget::editContactRecord(OrganizerEntry *entry)
+{
+    // Edit a contact in a modal dialog that reuses the schema-adaptive per-field
+    // editor. A throwaway single-row model carries the current Data file's schema
+    // and the entry being edited; edits write straight into the entry.
+    OrganizerModel temp(OrganizerModel::Contacts, nullptr);
+    if (m_contactsModel->hasDataColumns()) {
+        QStringList labels;
+        QVector<quint8> types;
+        for (int c = 0; c < m_contactsModel->columnCount(); ++c) {
+            labels << m_contactsModel->dataLabel(c);
+            types << m_contactsModel->columnType(c);
+        }
+        temp.setDataColumns(labels, types);
+    }
+    temp.setEntries({ entry });
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Contact"));
+    dlg.resize(360, 320);
+    auto *root = new QVBoxLayout(&dlg);
+    auto *scroll = new QScrollArea(&dlg);
+    scroll->setWidgetResizable(true);
+    auto *content = new QWidget(scroll);
+    auto *form = new QFormLayout(content);
+    scroll->setWidget(content);
+    root->addWidget(scroll, 1);
+
+    populateContactForm(form, &temp, 0, [&temp](int r, int col, const QVariant &v) {
+        temp.setData(temp.index(r, col), v, Qt::EditRole);
+    });
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    root->addWidget(buttons);
+
+    if (dlg.exec() != QDialog::Accepted)
+        return false;
+
+    // Give the record a display summary derived from its data so it identifies
+    // distinctly (the merge keys contacts by name); fall back to the role fields.
+    QString summary;
+    for (const QVariant &v : entry->field(QStringLiteral("siboDataValues")).toList()) {
+        const QString s = v.toString().trimmed();
+        if (!s.isEmpty()) { summary = s; break; }
+    }
+    if (summary.isEmpty()) {
+        const QString last = entry->field(QStringLiteral("lastName")).toString();
+        const QString first = entry->field(QStringLiteral("firstName")).toString();
+        summary = (last + QLatin1Char(' ') + first).trimmed();
+    }
+    if (!summary.isEmpty())
+        entry->setSummary(summary);
+    return true;
 }
 
 void OrganizerWidget::applyContactsSchema(const QStringList &labels,
@@ -2009,7 +2112,7 @@ bool OrganizerWidget::pushMergedSiboToDevice(const QString &remoteAgendaPath,
     if (QFile::exists(localAgenda)) {
         // localAgenda doubles as the structural template: writeAgenda reads it
         // fully before overwriting it.
-        if (!parser.writeAgenda(localAgenda, appointments, todos, variant, localAgenda)) {
+        if (!parser.writeAgenda(localAgenda, appointments, todos, variant, localAgenda, m_todoListNames)) {
             failures << tr("Agenda: %1").arg(parser.errorString());
         } else {
             const QByteArray localAgendaPath = localAgenda.toLocal8Bit();

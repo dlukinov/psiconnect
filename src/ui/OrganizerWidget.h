@@ -51,6 +51,7 @@ private slots:
     void onExportVcf();
     void onImportIcs();
     void onImportVcf();
+    void onManageTodoLists();   // create/rename to-do lists
     void onCalendarDateChanged();
     void onDataFileChanged();   // user picked a different \DAT\*.DBF as the contacts store
 
@@ -66,6 +67,7 @@ private:
     void loadFromStore();   // open the active profile's db and populate the models
     void saveToStore();     // persist the models + sync snapshot to the active profile's db
     void editEntry(OrganizerEntry *entry);   // open the full editor dialog
+    bool editContactRecord(OrganizerEntry *entry);   // modal schema-adaptive contact editor
     QStringList discoverSiboDataFiles() const;  // \DAT\*.DBF across all device drives
     void populateDataFileCombo();               // fill the picker from the device + restore selection
     void populateDataFileComboOffline();        // fill the picker from stored data files (no device)
