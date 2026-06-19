@@ -78,6 +78,13 @@ private:
     void refreshSelectedDataFileFromDevice();
     void updateContactDetail(int row);          // rebuild the stacked field/value panel
     QStringList currentContactColumnLabels() const;   // header labels of the contacts table
+
+    // Resizable, persisted table column layouts (per profile; per-DBF for contacts).
+    void setupResizableColumns(QTableView *view);
+    QString columnStateKey(QTableView *view) const;
+    void saveColumnState(QTableView *view);
+    void restoreColumnState(QTableView *view);
+    void restoreAllColumnStates();
     // Apply (and optionally persist) the selected Data file's field schema to the
     // contacts table so it shows the file's actual columns.
     void applyContactsSchema(const QStringList &labels, const QVector<quint8> &types, bool persist);
@@ -111,6 +118,11 @@ private:
     QTableView   *m_contactsView;
     QFormLayout  *m_contactDetailForm{nullptr};   // stacked per-field editor for the selected record
     bool          m_suppressDetailRebuild{false}; // guard: don't rebuild while committing an edit
+
+    // Debounced persistence of table column widths.
+    class QTimer *m_columnSaveTimer{nullptr};
+    QTableView   *m_columnSavePending{nullptr};
+    bool          m_restoringColumns{false};      // guard: don't persist while restoring
     QTableView   *m_appointmentsView;
     QTableView   *m_todosView;
     QCalendarWidget *m_calendarWidget;

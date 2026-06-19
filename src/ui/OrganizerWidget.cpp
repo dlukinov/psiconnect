@@ -39,6 +39,7 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QSplitter>
+#include <QTimer>
 #include <functional>
 #include <QMessageBox>
 #include <QProgressBar>
@@ -461,6 +462,14 @@ OrganizerWidget::OrganizerWidget(ConnectionManager *cm, QWidget *parent)
 
 void OrganizerWidget::setupUi()
 {
+    // Debounce column-width persistence so dragging doesn't write SQLite per pixel.
+    m_columnSaveTimer = new QTimer(this);
+    m_columnSaveTimer->setSingleShot(true);
+    m_columnSaveTimer->setInterval(500);
+    connect(m_columnSaveTimer, &QTimer::timeout, this, [this]() {
+        if (m_columnSavePending) saveColumnState(m_columnSavePending);
+    });
+
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(12, 12, 12, 12);
 
@@ -509,7 +518,7 @@ void OrganizerWidget::setupUi()
 
     m_contactsView = new QTableView(contactsPage);
     m_contactsView->setModel(m_contactsModel);
-    m_contactsView->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    setupResizableColumns(m_contactsView);
     m_contactsView->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_contactsView->setSelectionMode(QAbstractItemView::SingleSelection);
     // The list is for selection only; editing happens in the detail panel below.
@@ -572,7 +581,7 @@ void OrganizerWidget::setupUi()
 
     m_appointmentsView = new QTableView(appointmentsPage);
     m_appointmentsView->setModel(m_appointmentsModel);
-    m_appointmentsView->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    setupResizableColumns(m_appointmentsView);
     m_appointmentsView->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_appointmentsView->setEditTriggers(QAbstractItemView::NoEditTriggers); // double-click opens the editor
     appointmentsLayout->addLayout(appointmentsToolbar);
@@ -596,7 +605,7 @@ void OrganizerWidget::setupUi()
 
     m_todosView = new QTableView(todosPage);
     m_todosView->setModel(m_todosModel);
-    m_todosView->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    setupResizableColumns(m_todosView);
     m_todosView->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_todosView->setEditTriggers(QAbstractItemView::NoEditTriggers); // double-click opens the editor
     todosLayout->addLayout(todosToolbar);
@@ -625,7 +634,7 @@ void OrganizerWidget::setupUi()
     m_calendarWidget = new QCalendarWidget(calendarPage);
     m_calendarDayView = new QTableView(calendarPage);
     m_calendarDayView->setModel(m_calendarDayModel);
-    m_calendarDayView->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    setupResizableColumns(m_calendarDayView);
     m_calendarDayView->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_calendarDayView->setEditTriggers(QAbstractItemView::NoEditTriggers); // double-click opens the editor
     calendarLayout->addLayout(calendarToolbar);
@@ -769,6 +778,7 @@ void OrganizerWidget::loadFromStore()
 
     m_lastPushed = m_store.loadSyncBase(m_selectedDataFile);
     loadContactsSchema();   // render the contacts table with this file's columns
+    restoreAllColumnStates();
 }
 
 void OrganizerWidget::editEntry(OrganizerEntry *entry)
@@ -789,6 +799,12 @@ void OrganizerWidget::editEntry(OrganizerEntry *entry)
 void OrganizerWidget::saveToStore()
 {
     if (!m_store.isOpen()) return;
+    // Flush any pending column-width save first, while the current key (selected
+    // Data file / profile) is still in effect.
+    if (m_columnSaveTimer && m_columnSaveTimer->isActive()) {
+        m_columnSaveTimer->stop();
+        saveColumnState(m_columnSavePending);
+    }
     QList<OrganizerEntry*> all = m_contactsModel->entries();
     all += m_appointmentsModel->entries();
     all += m_todosModel->entries();
@@ -1243,6 +1259,61 @@ QStringList OrganizerWidget::currentContactColumnLabels() const
     for (int c = 0; c < m_contactsModel->columnCount(); ++c)
         labels << m_contactsModel->headerData(c, Qt::Horizontal).toString();
     return labels;
+}
+
+void OrganizerWidget::setupResizableColumns(QTableView *view)
+{
+    QHeaderView *h = view->horizontalHeader();
+    h->setSectionResizeMode(QHeaderView::Interactive);   // user-adjustable widths
+    h->setStretchLastSection(false);
+    connect(h, &QHeaderView::sectionResized, this, [this, view](int, int, int) {
+        if (m_restoringColumns) return;
+        m_columnSavePending = view;
+        m_columnSaveTimer->start();
+    });
+}
+
+QString OrganizerWidget::columnStateKey(QTableView *view) const
+{
+    // Contacts are per Data file (each DBF has its own columns); the agenda views
+    // are per profile.
+    if (view == m_contactsView)     return QStringLiteral("colstate:contacts:") + m_selectedDataFile;
+    if (view == m_appointmentsView) return QStringLiteral("colstate:appointments");
+    if (view == m_todosView)        return QStringLiteral("colstate:todos");
+    if (view == m_calendarDayView)  return QStringLiteral("colstate:calendar");
+    return QString();
+}
+
+void OrganizerWidget::saveColumnState(QTableView *view)
+{
+    if (!view || m_restoringColumns || !m_store.isOpen()) return;
+    const QString key = columnStateKey(view);
+    if (key.isEmpty()) return;
+    m_store.setSetting(key,
+        QString::fromLatin1(view->horizontalHeader()->saveState().toBase64()));
+}
+
+void OrganizerWidget::restoreColumnState(QTableView *view)
+{
+    if (!view || !m_store.isOpen()) return;
+    const QString key = columnStateKey(view);
+    if (key.isEmpty()) return;
+    const QByteArray state = QByteArray::fromBase64(m_store.setting(key).toLatin1());
+
+    m_restoringColumns = true;   // don't re-persist the widths we're applying
+    if (!state.isEmpty())
+        view->horizontalHeader()->restoreState(state);
+    else
+        view->resizeColumnsToContents();   // sensible first-time layout
+    m_restoringColumns = false;
+}
+
+void OrganizerWidget::restoreAllColumnStates()
+{
+    restoreColumnState(m_contactsView);
+    restoreColumnState(m_appointmentsView);
+    restoreColumnState(m_todosView);
+    restoreColumnState(m_calendarDayView);
 }
 
 void OrganizerWidget::onExportVcf()
@@ -2028,6 +2099,7 @@ void OrganizerWidget::applyContactsSchema(const QStringList &labels,
     if (persist && m_store.isOpen() && !m_selectedDataFile.isEmpty())
         m_store.setSetting(QStringLiteral("schema:") + m_selectedDataFile,
                            serializeSchema(labels, types));
+    restoreColumnState(m_contactsView);   // re-apply this file's saved column widths
 }
 
 void OrganizerWidget::loadContactsSchema()
