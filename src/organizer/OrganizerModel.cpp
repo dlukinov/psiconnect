@@ -238,7 +238,6 @@ QVariant OrganizerModel::data(const QModelIndex &index, int role) const
         return e->endDateTime().isValid()
                    ? e->endDateTime().toString(QLocale().dateTimeFormat(QLocale::ShortFormat))
                    : QString{};
-    case ColDescription: return e->description();
     case ColRepeat:      return repeatDescription(e);
     default:             return {};
     }
@@ -339,9 +338,6 @@ bool OrganizerModel::setData(const QModelIndex &index, const QVariant &value, in
         e->setEndDateTime(dt);
         break;
     }
-    case ColDescription:
-        e->setDescription(value.toString());
-        break;
     default:
         return false;
     }
@@ -367,7 +363,7 @@ Qt::ItemFlags OrganizerModel::flags(const QModelIndex &index) const
         return f;
     }
     if (index.column() == ColSummary || index.column() == ColStartDate
-        || index.column() == ColEndDate || index.column() == ColDescription) {
+        || index.column() == ColEndDate) {
         f |= Qt::ItemIsEditable;
     }
     return f;
@@ -405,7 +401,6 @@ QVariant OrganizerModel::headerData(int section, Qt::Orientation orientation, in
     case ColSummary:     return tr("Summary");
     case ColStartDate:   return tr("Start");
     case ColEndDate:     return tr("End");
-    case ColDescription: return tr("Description");
     case ColRepeat:      return tr("Repeat");
     default:             return {};
     }

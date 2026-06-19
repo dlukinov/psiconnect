@@ -26,7 +26,6 @@ public:
         ColSummary,
         ColStartDate,
         ColEndDate,
-        ColDescription,
         ColRepeat,
         ColCount
     };
