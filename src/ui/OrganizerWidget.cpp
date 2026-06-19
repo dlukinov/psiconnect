@@ -40,6 +40,8 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QTimer>
+#include <QCoreApplication>
+#include <QEventLoop>
 #include <functional>
 #include <QMessageBox>
 #include <QProgressBar>
@@ -54,6 +56,20 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+
+// Pump the Qt event loop during a (synchronous, blocking) RFSV transfer so the
+// window keeps repainting and the OS doesn't flag the app as unresponsive. RFSV
+// calls this per block; returning non-zero continues the transfer (0 aborts it).
+// User input is excluded so a click can't re-enter the sync mid-transfer.
+static int organizerTransferTick(void *, uint32_t)
+{
+    // Repaint/timer events only: exclude user input (no re-entrant clicks) and
+    // socket notifiers (don't process a mid-sync disconnect under our own stack;
+    // the transfer drives its socket directly, so this doesn't stall it).
+    QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents
+                                    | QEventLoop::ExcludeSocketNotifiers);
+    return 1;
+}
 
 // Base file name of a Psion (backslash-separated) remote path, e.g.
 // "M:\\DAT\\ADDRESS.DBF" -> "ADDRESS.DBF". Used to name the local sync copy.
@@ -913,6 +929,16 @@ void OrganizerWidget::onSyncOrganizer()
     auto *profile = m_connectionManager->activeProfile();
     if (!profile) return;
 
+    if (m_syncing) return;   // ignore re-entrant Sync requests during a sync
+    m_syncing = true;
+    m_syncBtn->setEnabled(false);
+    // Re-enable on every exit path; the event loop is pumped during transfers, so
+    // a queued click must land on a disabled button.
+    struct SyncScope {
+        bool *flag; QPushButton *btn;
+        ~SyncScope() { *flag = false; btn->setEnabled(true); }
+    } syncScope{&m_syncing, m_syncBtn};
+
     const bool isSibo = (profile->platform() == PsionPlatform::SIBO);
 
     // SIBO Agenda documents live in the \AGN directory with a .AGN extension and
@@ -991,7 +1017,7 @@ void OrganizerWidget::onSyncOrganizer()
         auto copyErr = fs->copyFromPsion(remotePath.constData(),
                                          localPath.constData(),
                                          nullptr,
-                                         nullptr);
+                                         &organizerTransferTick);
 
         // E_PSI_FILE_LOCKED (-40) means the file is still open on the device —
         // the preflight guard missed it. Run the close flow for this file and
@@ -1013,7 +1039,7 @@ void OrganizerWidget::onSyncOrganizer()
             copyErr = fs->copyFromPsion(remotePath.constData(),
                                         localPath.constData(),
                                         nullptr,
-                                        nullptr);
+                                        &organizerTransferTick);
 
             // Still locked — the device can't close it for us. Ask the user to
             // close the app on the Psion itself and retry, rather than aborting.
@@ -1032,7 +1058,7 @@ void OrganizerWidget::onSyncOrganizer()
                 copyErr = fs->copyFromPsion(remotePath.constData(),
                                             localPath.constData(),
                                             nullptr,
-                                            nullptr);
+                                            &organizerTransferTick);
             }
         }
 
@@ -1962,7 +1988,7 @@ void OrganizerWidget::refreshSelectedDataFileFromDevice()
 
     const QByteArray remoteB = m_selectedDataFile.toLocal8Bit();
     const QByteArray localB = local.toLocal8Bit();
-    const auto err = fs->copyFromPsion(remoteB.constData(), localB.constData(), nullptr, nullptr);
+    const auto err = fs->copyFromPsion(remoteB.constData(), localB.constData(), nullptr, &organizerTransferTick);
     if (static_cast<int>(err) != 0) {
         // Locked/absent: leave the locally-cached view untouched. A full Sync will
         // surface and resolve any access problem.
@@ -2257,7 +2283,7 @@ bool OrganizerWidget::pushMergedSiboToDevice(const QString &remoteAgendaPath,
             const QByteArray localContactsPath = localContacts.toLocal8Bit();
             const QByteArray remoteContactsBytes = remoteContactsPath.toLocal8Bit();
             auto contactsErr = conn->rfsvHandle()->copyToPsion(
-                localContactsPath.constData(), remoteContactsBytes.constData(), nullptr, nullptr);
+                localContactsPath.constData(), remoteContactsBytes.constData(), nullptr, &organizerTransferTick);
             if (static_cast<int>(contactsErr) != 0)
                 failures << tr("Contacts upload failed (error %1)").arg(static_cast<int>(contactsErr));
         }
@@ -2275,7 +2301,7 @@ bool OrganizerWidget::pushMergedSiboToDevice(const QString &remoteAgendaPath,
             const QByteArray localAgendaPath = localAgenda.toLocal8Bit();
             const QByteArray remoteAgendaBytes = remoteAgendaPath.toLocal8Bit();
             auto err = conn->rfsvHandle()->copyToPsion(
-                localAgendaPath.constData(), remoteAgendaBytes.constData(), nullptr, nullptr);
+                localAgendaPath.constData(), remoteAgendaBytes.constData(), nullptr, &organizerTransferTick);
             qWarning().noquote() << "[OrganizerSync] wrote agenda" << QFileInfo(localAgenda).size()
                                  << "bytes (appts=" << appointments.size()
                                  << "todos=" << todos.size() << ") -> upload err=" << static_cast<int>(err);
@@ -2329,7 +2355,7 @@ bool OrganizerWidget::pushMergedEpocToDevice(const QList<OrganizerEntry*> &conta
         localContactsPath.constData(),
         "C:\\System\\Data\\Contacts.cdb",
         nullptr,
-        nullptr);
+        &organizerTransferTick);
     if (static_cast<int>(contactsErr) != 0) {
         QMessageBox::warning(this,
                              tr("Contacts Upload Failed"),
@@ -2341,7 +2367,7 @@ bool OrganizerWidget::pushMergedEpocToDevice(const QList<OrganizerEntry*> &conta
         localCalendarPath.constData(),
         "C:\\System\\Data\\Calendar",
         nullptr,
-        nullptr);
+        &organizerTransferTick);
     if (static_cast<int>(calendarErr) != 0) {
         QMessageBox::warning(this,
                              tr("Calendar Upload Failed"),
