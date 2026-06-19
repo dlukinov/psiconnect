@@ -932,12 +932,14 @@ void OrganizerWidget::onSyncOrganizer()
     if (m_syncing) return;   // ignore re-entrant Sync requests during a sync
     m_syncing = true;
     m_syncBtn->setEnabled(false);
+    m_connectionManager->setDeviceBusy(true);   // other device access defers while we transfer
     // Re-enable on every exit path; the event loop is pumped during transfers, so
-    // a queued click must land on a disabled button.
+    // a queued click must land on a disabled button and other device polling must
+    // not run concurrently on the non-reentrant connection.
     struct SyncScope {
-        bool *flag; QPushButton *btn;
-        ~SyncScope() { *flag = false; btn->setEnabled(true); }
-    } syncScope{&m_syncing, m_syncBtn};
+        bool *flag; QPushButton *btn; ConnectionManager *cm;
+        ~SyncScope() { *flag = false; btn->setEnabled(true); cm->setDeviceBusy(false); }
+    } syncScope{&m_syncing, m_syncBtn, m_connectionManager};
 
     const bool isSibo = (profile->platform() == PsionPlatform::SIBO);
 
@@ -1981,6 +1983,14 @@ void OrganizerWidget::refreshSelectedDataFileFromDevice()
         || m_selectedDataFile.isEmpty())
         return;
 
+    // If this file's schema is already cached, the contacts table renders correctly
+    // from the store — skip the (potentially large) device download so connecting
+    // stays fast. A full Sync merges any device-side changes. Only the first
+    // encounter with a file needs the on-connect download (to learn its columns).
+    if (m_store.isOpen()
+        && !m_store.setting(QStringLiteral("schema:") + m_selectedDataFile).isEmpty())
+        return;
+
     const QString tmpDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation)
                            + QLatin1String("/psiconnect-sync");
     QDir().mkpath(tmpDir);
@@ -1988,7 +1998,13 @@ void OrganizerWidget::refreshSelectedDataFileFromDevice()
 
     const QByteArray remoteB = m_selectedDataFile.toLocal8Bit();
     const QByteArray localB = local.toLocal8Bit();
-    const auto err = fs->copyFromPsion(remoteB.constData(), localB.constData(), nullptr, &organizerTransferTick);
+    // First-time download: pump the event loop for responsiveness, and mark the
+    // device busy so the dashboard's device-info worker defers (the connection is
+    // not reentrant) rather than colliding mid-transfer.
+    m_connectionManager->setDeviceBusy(true);
+    const auto err = fs->copyFromPsion(remoteB.constData(), localB.constData(),
+                                       nullptr, &organizerTransferTick);
+    m_connectionManager->setDeviceBusy(false);
     if (static_cast<int>(err) != 0) {
         // Locked/absent: leave the locally-cached view untouched. A full Sync will
         // surface and resolve any access problem.

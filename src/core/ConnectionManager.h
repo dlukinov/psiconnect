@@ -41,6 +41,14 @@ public:
 
     PdaProfile* activeProfile() const;
 
+    /**
+     * Whether a foreground device operation (e.g. an organizer sync) is in
+     * progress. The plptools connection is not reentrant, so other device access
+     * (device-info polling, etc.) must defer while this is true.
+     */
+    bool isDeviceBusy() const { return m_deviceBusy; }
+    void setDeviceBusy(bool busy) { m_deviceBusy = busy; }
+
 signals:
     void deviceConnected(PdaProfile *profile);
     void deviceDisconnected();
@@ -64,6 +72,7 @@ private:
     QTimer *m_retryTimer{nullptr};
     QFutureWatcher<bool> *m_connectWatcher{nullptr};
     bool m_connectInProgress{false};
+    bool m_deviceBusy{false};
     QString m_pendingPort;
 
     static constexpr int CONNECT_RETRY_MS = 2000;

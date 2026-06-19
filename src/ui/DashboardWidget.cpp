@@ -503,6 +503,12 @@ static QString mediaTypeStr(MediaType t)
 void DashboardWidget::fetchDeviceInfo()
 {
     if (!m_connectionManager->isConnected()) return;
+    // The plptools connection is not reentrant: if a foreground device operation
+    // (e.g. an organizer sync) is running, defer rather than query concurrently.
+    if (m_connectionManager->isDeviceBusy()) {
+        QTimer::singleShot(800, this, &DashboardWidget::fetchDeviceInfo);
+        return;
+    }
     if (m_infoWatcher->isRunning()) return;
 
     auto *conn = m_connectionManager->connection();
