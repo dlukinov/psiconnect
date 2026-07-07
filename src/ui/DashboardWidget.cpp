@@ -30,6 +30,17 @@
 
 namespace {
 
+// RAII guard that marks the connection busy for a whole device operation, so the
+// dashboard's device-info poll (a QtConcurrent task) defers instead of touching
+// the non-reentrant RFSV/RPCS handles on another thread. Clears on every exit path.
+struct DeviceBusyGuard {
+    ConnectionManager *cm;
+    explicit DeviceBusyGuard(ConnectionManager *c) : cm(c) { cm->setDeviceBusy(true); }
+    ~DeviceBusyGuard() { cm->setDeviceBusy(false); }
+    DeviceBusyGuard(const DeviceBusyGuard &) = delete;
+    DeviceBusyGuard &operator=(const DeviceBusyGuard &) = delete;
+};
+
 void collectRemoteFilesRecursive(RFSV *fs, const QString &remotePath, QStringList *out)
 {
     if (!fs || !out) return;
@@ -384,6 +395,12 @@ void DashboardWidget::onBackupClicked()
         m_profileManager->save();
     }
 
+    // Hold the connection for the rest of the backup (device walk, pre-flight and
+    // copy) so the device-info poll can't run concurrently on the non-reentrant
+    // RFSV/RPCS handles from another thread — that race can corrupt the link and
+    // crash. Cleared automatically when this function returns.
+    DeviceBusyGuard busyGuard(m_connectionManager);
+
     const QDateTime now = QDateTime::currentDateTime();
     const QStringList remoteFiles = enumerateBackupRemoteFiles(fs, profile->backupDrives());
     QString preflightError;
@@ -447,6 +464,10 @@ void DashboardWidget::onRestoreClicked()
                               QMessageBox::No) != QMessageBox::Yes) {
         return;
     }
+
+    // Same guard as backup: keep the device-info poll off the connection while the
+    // restore transfer runs on its worker thread.
+    DeviceBusyGuard busyGuard(m_connectionManager);
 
     BackupTransferDialog dlg(fs,
                              BackupTransferDialog::Mode::Restore,

@@ -310,6 +310,10 @@ void BackupTransferDialog::onFinished()
     } else {
         m_statusLabel->setText(tr("Operation complete."));
     }
+    // The button now means "Close", not "Cancel": drop the cancel handler first,
+    // otherwise clicking it would set the cancel flag and a *completed* backup
+    // would be treated as cancelled (skipping metadata/retention).
+    disconnect(m_cancelBtn, &QPushButton::clicked, this, &BackupTransferDialog::onCancelClicked);
     m_cancelBtn->setText(tr("Close"));
     m_cancelBtn->setEnabled(true);
     connect(m_cancelBtn, &QPushButton::clicked, this, &QDialog::accept);
