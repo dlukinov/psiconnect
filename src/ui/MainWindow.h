@@ -50,6 +50,7 @@ private slots:
     void onDisconnectRequested();
     void onNewProfile();
     void onEditProfile(PdaProfile *profile);
+    void onOpenSettings();
     void onSidebarSelectionChanged(int row);
     void onStatusMessage(const QString &msg);
 
@@ -59,6 +60,7 @@ private:
     void setupSidebar();
     void setupStatusBar();
     void updateProfileMenu();
+    void updateNcpdIndicator();
     void connectBackend();
 
     // Backend
@@ -80,10 +82,12 @@ private:
     LogsWidget       *m_logsWidget;
 
     QLabel  *m_statusLabel;
+    QLabel  *m_ncpdLabel;
 
     // Actions
     QAction *m_actNewProfile;
     QAction *m_actConnect;
     QAction *m_actDisconnect;
+    QAction *m_actSettings;
     QAction *m_actAbout;
 };

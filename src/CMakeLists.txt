@@ -4,6 +4,7 @@ set(SOURCES
     # Core
     core/PdaProfile.cpp
     core/ProfileManager.cpp
+    core/AppSettings.cpp
     core/PlpConnection.cpp
     core/ConnectionManager.cpp
     core/NcpdProcess.cpp
@@ -27,6 +28,7 @@ set(SOURCES
     # UI
     ui/MainWindow.cpp
     ui/ProfileDialog.cpp
+    ui/SettingsDialog.cpp
     ui/EventEditorDialog.cpp
     ui/VCardFieldMapDialog.cpp
     ui/TodoListsDialog.cpp
@@ -55,6 +57,7 @@ set(SOURCES
 set(HEADERS
     core/PdaProfile.h
     core/ProfileManager.h
+    core/AppSettings.h
     core/PlpConnection.h
     core/ConnectionManager.h
     core/DeviceDetector.h
@@ -75,6 +78,7 @@ set(HEADERS
 
     ui/MainWindow.h
     ui/ProfileDialog.h
+    ui/SettingsDialog.h
     ui/EventEditorDialog.h
     ui/VCardFieldMapDialog.h
     ui/TodoListsDialog.h

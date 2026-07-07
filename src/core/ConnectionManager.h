@@ -37,9 +37,21 @@ public:
 
     bool isConnected() const;
 
+    /** Whether PsiConnect currently owns a running ncpd process (starting or up). */
+    bool isOwnNcpdRunning() const { return m_ncpdProcess != nullptr; }
+
     PlpConnection* connection() const;
 
     PdaProfile* activeProfile() const;
+
+    /**
+     * Best-effort check whether something is already listening on the ncpd TCP
+     * port (127.0.0.1:port). If true, a foreign ncpd — typically the system
+     * plptools service — is squatting on the port: PsiConnect's own ncpd will
+     * fail to bind and the client would silently talk to the stranger, which is
+     * usually bound to a different serial device. Used to warn before connecting.
+     */
+    static bool isNcpdPortInUse(int port);
 
     /**
      * Whether a foreground device operation (e.g. an organizer sync) is in
@@ -74,6 +86,7 @@ private:
     bool m_connectInProgress{false};
     bool m_deviceBusy{false};
     QString m_pendingPort;
+    int m_ncpdPort{7501};   // TCP port for this session's ncpd (from AppSettings)
 
     static constexpr int CONNECT_RETRY_MS = 2000;
 };

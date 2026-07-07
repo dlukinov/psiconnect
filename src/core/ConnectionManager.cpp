@@ -2,8 +2,11 @@
 #include "NcpdProcess.h"
 #include "PlpConnection.h"
 #include "PdaProfile.h"
+#include "AppSettings.h"
 
 #include <QDebug>
+#include <QHostAddress>
+#include <QTcpSocket>
 #include <QtConcurrent/QtConcurrentRun>
 
 ConnectionManager::ConnectionManager(QObject *parent)
@@ -42,6 +45,11 @@ void ConnectionManager::connectDevice(PdaProfile *profile, const QString &serial
     m_pendingPort   = serialPort;
     m_connectInProgress = false;
 
+    // Capture the configured port for the whole session so the spawned ncpd and
+    // the client (launchConnectWorker) always agree, even if the user edits the
+    // setting mid-session.
+    m_ncpdPort = AppSettings::ncpdPort();
+
     emit statusMessage(tr("Starting ncpd on %1…").arg(serialPort));
     startNcpd(serialPort);
 }
@@ -77,17 +85,21 @@ void ConnectionManager::startNcpd(const QString &serialPort)
     //  -s  --serial=DEV   Serial device
     //  -b  --baudrate=N   Baud rate (required for SIBO/Series 3; omit for EPOC default)
     //  -e  --autoexit     Exit when Psion disconnects
+    //  -p  --port=H:P     TCP endpoint ncpd listens on. Pinning this to our
+    //                     configured port (default 7501) keeps us off any
+    //                     system-wide ncpd and lets the user pick a free port.
     QStringList args {
         QStringLiteral("-d"),
         QStringLiteral("-s"), serialPort,
         QStringLiteral("-e"),
+        QStringLiteral("-p"), QStringLiteral("127.0.0.1:%1").arg(m_ncpdPort),
     };
     const int baud = m_activeProfile ? m_activeProfile->baudRate() : 0;
     if (baud > 0) {
         args << QStringLiteral("-b") << QString::number(baud);
     }
     m_ncpdProcess->setProcessChannelMode(QProcess::SeparateChannels);
-    m_ncpdProcess->start(QStringLiteral("ncpd"), args);
+    m_ncpdProcess->start(AppSettings::ncpdExecutable(), args);
 }
 
 void ConnectionManager::onNcpdStarted()
@@ -107,7 +119,7 @@ void ConnectionManager::launchConnectWorker()
     // Run the blocking TCP+NCP$INFO exchange in a thread pool thread
     // so the Qt event loop (and therefore the GUI) stays responsive.
     QFuture<bool> future = QtConcurrent::run([this]() {
-        if (!m_connection->connect())
+        if (!m_connection->connect(QStringLiteral("127.0.0.1"), m_ncpdPort))
             return false;
 
         // Bring the SIBO remote command service online right after connecting
@@ -236,3 +248,16 @@ bool ConnectionManager::isConnected() const
 
 PlpConnection* ConnectionManager::connection() const { return m_connection; }
 PdaProfile*    ConnectionManager::activeProfile() const { return m_activeProfile; }
+
+bool ConnectionManager::isNcpdPortInUse(int port)
+{
+    // If we can open a TCP connection to the loopback port, something is already
+    // listening there — almost certainly a stray/system ncpd. A short timeout
+    // keeps this snappy; loopback connects succeed near-instantly when a
+    // listener is present and fail fast (connection refused) when it isn't.
+    QTcpSocket sock;
+    sock.connectToHost(QHostAddress::LocalHost, static_cast<quint16>(port));
+    const bool inUse = sock.waitForConnected(300);
+    sock.abort();
+    return inUse;
+}

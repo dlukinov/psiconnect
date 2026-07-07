@@ -1,5 +1,6 @@
 #include "MainWindow.h"
 #include "ProfileDialog.h"
+#include "SettingsDialog.h"
 #include "DashboardWidget.h"
 #include "FileManagerWidget.h"
 #include "OrganizerWidget.h"
@@ -11,18 +12,22 @@
 #include "core/ConnectionManager.h"
 #include "core/DeviceDetector.h"
 #include "core/AppLibrary.h"
+#include "core/AppSettings.h"
 #include "core/PdaProfile.h"
 #include "core/LogBridge.h"
 
 #include <QAction>
 #include <QApplication>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidget>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPushButton>
 #include <QStatusBar>
+#include <QTimer>
 #include <QToolBar>
 #include <QVBoxLayout>
 
@@ -170,6 +175,12 @@ void MainWindow::setupActions()
     connect(m_actDisconnect, &QAction::triggered, this, &MainWindow::onDisconnectRequested);
     connMenu->addAction(m_actDisconnect);
 
+    connMenu->addSeparator();
+    m_actSettings = new QAction(tr("ncpd &Settings…"), this);
+    m_actSettings->setShortcut(QKeySequence::Preferences);
+    connect(m_actSettings, &QAction::triggered, this, &MainWindow::onOpenSettings);
+    connMenu->addAction(m_actSettings);
+
     // ── Help menu ─────────────────────────────────────────────────────────────
     auto *helpMenu = menuBar()->addMenu(tr("&Help"));
     m_actAbout = helpMenu->addAction(tr("&About PsiConnect"), this, [this]() {
@@ -184,6 +195,53 @@ void MainWindow::setupStatusBar()
 {
     m_statusLabel = new QLabel(tr("Not connected"), this);
     statusBar()->addPermanentWidget(m_statusLabel);
+
+    auto *sep = new QFrame(this);
+    sep->setFrameShape(QFrame::VLine);
+    sep->setFrameShadow(QFrame::Sunken);
+    statusBar()->addPermanentWidget(sep);
+
+    // Live ncpd indicator: which TCP port is active, and whose ncpd owns it.
+    m_ncpdLabel = new QLabel(this);
+    statusBar()->addPermanentWidget(m_ncpdLabel);
+
+    // Refresh periodically so an external ncpd appearing/leaving on the port is
+    // reflected without user action. The loopback probe is effectively instant.
+    auto *ncpdTimer = new QTimer(this);
+    ncpdTimer->setInterval(4000);
+    connect(ncpdTimer, &QTimer::timeout, this, &MainWindow::updateNcpdIndicator);
+    ncpdTimer->start();
+
+    updateNcpdIndicator();
+}
+
+void MainWindow::updateNcpdIndicator()
+{
+    const int port = AppSettings::ncpdPort();
+    QString text, color, tip;
+
+    if (m_connectionManager->isConnected()) {
+        text  = tr("ncpd :%1 ●").arg(port);
+        color = QStringLiteral("#2e7d32");           // green
+        tip   = tr("Connected through PsiConnect's ncpd on 127.0.0.1:%1").arg(port);
+    } else if (m_connectionManager->isOwnNcpdRunning()) {
+        text  = tr("ncpd :%1 …").arg(port);
+        color = QStringLiteral("#3d6faf");           // blue
+        tip   = tr("PsiConnect's ncpd is running on 127.0.0.1:%1, waiting for the Psion").arg(port);
+    } else if (ConnectionManager::isNcpdPortInUse(port)) {
+        text  = tr("ncpd :%1 ⚠ external").arg(port);
+        color = QStringLiteral("#c46b02");           // amber
+        tip   = tr("Port %1 is held by another ncpd (e.g. the system plptools service). "
+                   "PsiConnect can't start its own here — pick a free port in ncpd Settings.").arg(port);
+    } else {
+        text  = tr("ncpd :%1").arg(port);
+        color = QStringLiteral("#888888");           // grey / idle
+        tip   = tr("ncpd port %1 — idle. Change it in Connection → ncpd Settings.").arg(port);
+    }
+
+    m_ncpdLabel->setText(text);
+    m_ncpdLabel->setStyleSheet(QStringLiteral("color:%1; padding:0 8px;").arg(color));
+    m_ncpdLabel->setToolTip(tip);
 }
 
 void MainWindow::connectBackend()
@@ -221,6 +279,7 @@ void MainWindow::onDeviceConnected(PdaProfile *profile)
     m_statusLabel->setText(tr("Connected: %1").arg(profile->name()));
     m_actConnect->setEnabled(false);
     m_actDisconnect->setEnabled(true);
+    updateNcpdIndicator();
     m_dashboardWidget->onDeviceConnected(profile);
     m_fileManagerWidget->onDeviceConnected();
     m_organizerWidget->onDeviceConnected();
@@ -232,6 +291,7 @@ void MainWindow::onDeviceDisconnected()
     m_statusLabel->setText(tr("Not connected"));
     m_actConnect->setEnabled(true);
     m_actDisconnect->setEnabled(false);
+    updateNcpdIndicator();
     m_dashboardWidget->onDeviceDisconnected();
     m_fileManagerWidget->onDeviceDisconnected();
     m_organizerWidget->onDeviceDisconnected();
@@ -241,7 +301,47 @@ void MainWindow::onDeviceDisconnected()
 void MainWindow::onConnectRequested(PdaProfile *profile, const QString &port)
 {
     if (m_connectionManager->isConnected()) return;
+
+    // Guard against a foreign ncpd (usually the system plptools service) already
+    // holding our TCP port: PsiConnect's own ncpd can't bind it, so we'd end up
+    // talking to the stranger — which is bound to some other serial device and
+    // never sees this Psion. Warn before we start rather than silently misbehave.
+    const int ncpdPort = AppSettings::ncpdPort();
+    if (ConnectionManager::isNcpdPortInUse(ncpdPort)) {
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Warning);
+        box.setWindowTitle(tr("ncpd already running"));
+        box.setText(tr("Another process is already listening on 127.0.0.1:%1 — "
+                       "usually the system plptools <b>ncpd</b> service.").arg(ncpdPort));
+        box.setInformativeText(tr(
+            "PsiConnect can't start its own ncpd on that port, so it may connect to the "
+            "wrong serial device — the usual cause of a Psion that never connects.\n\n"
+            "Stop the system service:\n    sudo service plptools stop\n\n"
+            "…or choose a different port in ncpd Settings."));
+        QPushButton *settingsBtn = box.addButton(tr("Open ncpd Settings…"), QMessageBox::ActionRole);
+        QPushButton *anywayBtn   = box.addButton(tr("Connect Anyway"), QMessageBox::AcceptRole);
+        box.addButton(QMessageBox::Cancel);
+        box.setDefaultButton(settingsBtn);
+        box.exec();
+
+        if (box.clickedButton() == settingsBtn) {
+            onOpenSettings();
+            return;
+        }
+        if (box.clickedButton() != anywayBtn)
+            return; // Cancel
+        // else: user chose to connect anyway — fall through.
+    }
+
     m_connectionManager->connectDevice(profile, port);
+}
+
+void MainWindow::onOpenSettings()
+{
+    SettingsDialog dlg(this);
+    dlg.exec();
+    // The port may have changed — reflect it in the indicator immediately.
+    updateNcpdIndicator();
 }
 
 void MainWindow::onDisconnectRequested()
