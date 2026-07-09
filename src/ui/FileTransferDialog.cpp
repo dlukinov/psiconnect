@@ -2,6 +2,8 @@
 #include "../core/PlpConnection.h"
 #include "../../third_party/plptools/rfsv.h"
 #include "../../third_party/plptools/drive.h"
+#include "../../third_party/plptools/plpdirent.h"
+#include "../../third_party/plptools/psitime.h"
 #include <QSet>
 
 #include <QBoxLayout>
@@ -12,6 +14,8 @@
 #include <QtConcurrent>
 #include <QFutureWatcher>
 #include <QFileInfo>
+#include <QDateTime>
+#include <QLocale>
 #include <QDirIterator>
 #include <QMessageBox>
 
@@ -270,7 +274,7 @@ void FileTransferDialog::transferWorker()
         } else if (m_fileActionOverride == ReplaceAll) {
             action = ReplaceAll;
         } else {
-            action = checkFileExists(fp.remote);
+            action = checkFileExists(fp.remote, fp.local);
         }
         
         if (action == Skip || action == SkipAll) {
@@ -317,38 +321,75 @@ void FileTransferDialog::transferWorker()
     }
 }
 
-FileTransferDialog::FileAction FileTransferDialog::checkFileExists(const QString &remotePath)
+FileTransferDialog::FileAction FileTransferDialog::checkFileExists(const QString &remotePath,
+                                                                   const QString &localPath)
 {
-    // Try to get attributes of the remote file to see if it exists
-    uint32_t attr;
-    const Enum<RFSV::errs> err = m_fs->fgetattr(remotePath.toStdString().c_str(), attr);
-    
-    if (err == RFSV::E_PSI_GEN_NONE) {
-        // File exists, ask user what to do
-        FileAction result = Skip;
-        QMetaObject::invokeMethod(this, [this, remotePath, &result]() {
-            const int btn = QMessageBox::question(this, tr("File Exists"),
-                tr("File already exists on device:\n%1\n\nDo you want to replace it?").arg(remotePath),
-                QMessageBox::Yes | QMessageBox::YesAll | QMessageBox::No | QMessageBox::NoAll | QMessageBox::Cancel,
-                QMessageBox::No);
-            
-            if (btn == QMessageBox::Yes) {
-                result = Replace;
-            } else if (btn == QMessageBox::YesAll) {
-                result = ReplaceAll;
-            } else if (btn == QMessageBox::No) {
-                result = Skip;
-            } else if (btn == QMessageBox::NoAll) {
-                result = SkipAll;
-            } else {
-                result = Cancel;
-            }
-        }, Qt::BlockingQueuedConnection);
-        
-        return result;
+    // fgeteattr gives us existence *and* the size/mtime in one round-trip, so we
+    // can show the user a side-by-side comparison of the two files.
+    PlpDirent entry;
+    const Enum<RFSV::errs> err = m_fs->fgeteattr(remotePath.toStdString().c_str(), entry);
+    if (err != RFSV::E_PSI_GEN_NONE) {
+        // Doesn't exist (or can't be stat'd) — nothing to overwrite, just upload.
+        return Replace;
     }
-    
-    // File doesn't exist, safe to proceed
-    return Replace;
+
+    // Gather both files' size/modification time while we're on the worker thread.
+    const qulonglong remoteSize = entry.getSize();
+    const QDateTime  remoteMTime = QDateTime::fromSecsSinceEpoch(entry.getPsiTime().getTime());
+
+    const QFileInfo  lfi(localPath);
+    const qulonglong localSize  = static_cast<qulonglong>(lfi.size());
+    const QDateTime  localMTime = lfi.lastModified();
+
+    FileAction result = Skip;
+    QMetaObject::invokeMethod(this, [&]() {
+        auto fmtSize = [](qulonglong n) {
+            return tr("%1 bytes (%2)")
+                .arg(QLocale().toString(static_cast<qulonglong>(n)),
+                     QLocale().formattedDataSize(static_cast<qint64>(n)));
+        };
+        auto fmtTime = [](const QDateTime &dt, bool newer) {
+            const QString s = dt.isValid()
+                ? dt.toString(QStringLiteral("yyyy-MM-dd hh:mm:ss"))
+                : tr("unknown");
+            return newer ? s + tr(" <i>(newer)</i>") : s;
+        };
+        const bool localNewer  = localMTime.isValid() && remoteMTime.isValid() && localMTime  > remoteMTime;
+        const bool remoteNewer = localMTime.isValid() && remoteMTime.isValid() && remoteMTime > localMTime;
+
+        const QString body = tr(
+            "<b>File already exists on device:</b><br>%1<br><br>"
+            "<table cellpadding='4' cellspacing='0'>"
+            "<tr><td></td><th align='left'>On device</th><th align='left'>New (local)</th></tr>"
+            "<tr><td><b>Size</b></td><td>%2</td><td>%3</td></tr>"
+            "<tr><td><b>Modified</b></td><td>%4</td><td>%5</td></tr>"
+            "</table><br>Replace the file on the device?")
+            .arg(remotePath.toHtmlEscaped(),
+                 fmtSize(remoteSize), fmtSize(localSize),
+                 fmtTime(remoteMTime, remoteNewer), fmtTime(localMTime, localNewer));
+
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Question);
+        box.setWindowTitle(tr("File Exists"));
+        box.setTextFormat(Qt::RichText);
+        box.setText(body);
+        box.setStandardButtons(QMessageBox::Yes | QMessageBox::YesAll
+                               | QMessageBox::No | QMessageBox::NoAll | QMessageBox::Cancel);
+        box.setDefaultButton(QMessageBox::No);
+        box.button(QMessageBox::Yes)->setText(tr("Replace"));
+        box.button(QMessageBox::YesAll)->setText(tr("Replace All"));
+        box.button(QMessageBox::No)->setText(tr("Skip"));
+        box.button(QMessageBox::NoAll)->setText(tr("Skip All"));
+
+        switch (box.exec()) {
+        case QMessageBox::Yes:    result = Replace;    break;
+        case QMessageBox::YesAll: result = ReplaceAll; break;
+        case QMessageBox::No:     result = Skip;       break;
+        case QMessageBox::NoAll:  result = SkipAll;    break;
+        default:                  result = Cancel;     break;
+        }
+    }, Qt::BlockingQueuedConnection);
+
+    return result;
 }
 

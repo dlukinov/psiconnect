@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QString>
+#include <QStringList>
 
 /**
  * Thin wrapper over QSettings for app-wide preferences that are not tied to a
@@ -23,5 +24,10 @@ void setNcpdPort(int port);
 /** ncpd executable to launch (name resolved via PATH, or an absolute path). */
 QString ncpdExecutable();
 void    setNcpdExecutable(const QString &exe);
+
+/** Most-recently uploaded local file paths (newest first), for quick re-selection. */
+QStringList recentUploadPaths();
+/** Record a path as most-recent (de-duplicated, capped). */
+void        addRecentUploadPath(const QString &path);
 
 } // namespace AppSettings

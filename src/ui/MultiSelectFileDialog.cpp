@@ -1,14 +1,19 @@
 #include "MultiSelectFileDialog.h"
 
+#include "core/AppSettings.h"
+
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QTreeView>
 #include <QFileSystemModel>
 #include <QLineEdit>
+#include <QComboBox>
 #include <QPushButton>
 #include <QHeaderView>
 #include <QStandardPaths>
 #include <QLabel>
+#include <QFileInfo>
+#include <QDir>
 
 MultiSelectFileDialog::MultiSelectFileDialog(QWidget *parent)
     : QDialog(parent)
@@ -34,6 +39,10 @@ MultiSelectFileDialog::MultiSelectFileDialog(QWidget *parent)
     m_locationBar->setReadOnly(true);
     m_locationBar->setText(m_currentPath);
 
+    m_recentCombo = new QComboBox(this);
+    m_recentCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    populateRecent();
+
     m_upBtn = new QPushButton(tr("Up"), this);
     m_homeBtn = new QPushButton(tr("Home"), this);
     m_okBtn = new QPushButton(tr("OK"), this);
@@ -48,11 +57,23 @@ MultiSelectFileDialog::MultiSelectFileDialog(QWidget *parent)
     connect(m_homeBtn, &QPushButton::clicked, this, &MultiSelectFileDialog::onHomeClicked);
     connect(m_okBtn, &QPushButton::clicked, this, &MultiSelectFileDialog::onOkClicked);
     connect(m_cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
+    connect(m_recentCombo, QOverload<int>::of(&QComboBox::activated),
+            this, &MultiSelectFileDialog::onRecentActivated);
 }
 
 void MultiSelectFileDialog::setupUi()
 {
     auto *root = new QVBoxLayout(this);
+
+    // Recent-uploads shortcut (hidden when there is no history)
+    auto *recentLayout = new QHBoxLayout;
+    auto *recentLabel = new QLabel(tr("Recent:"), this);
+    recentLayout->addWidget(recentLabel);
+    recentLayout->addWidget(m_recentCombo, 1);
+    root->addLayout(recentLayout);
+    const bool haveRecent = m_recentCombo->count() > 1;  // >1 because of the placeholder
+    recentLabel->setVisible(haveRecent);
+    m_recentCombo->setVisible(haveRecent);
 
     // Location bar with navigation buttons
     auto *navLayout = new QHBoxLayout;
@@ -124,9 +145,75 @@ void MultiSelectFileDialog::onHomeClicked()
 
 void MultiSelectFileDialog::onOkClicked()
 {
-    if (!selectedFiles().isEmpty()) {
-        accept();
+    const QStringList files = selectedFiles();
+    if (files.isEmpty()) return;
+
+    // Remember plain files (not directories) for quick re-selection next time,
+    // newest first.
+    for (const QString &f : files) {
+        if (QFileInfo(f).isFile())
+            AppSettings::addRecentUploadPath(f);
     }
+    accept();
+}
+
+void MultiSelectFileDialog::populateRecent()
+{
+    m_recentCombo->clear();
+    m_recentCombo->addItem(tr("— Recent uploads —"), QString());
+
+    const QStringList recent = AppSettings::recentUploadPaths();
+    for (const QString &path : recent) {
+        const QFileInfo fi(path);
+        if (!fi.exists() || !fi.isFile()) continue;   // skip vanished/moved files
+        // Show "name — /parent/dir" so identically named files stay distinguishable.
+        m_recentCombo->addItem(tr("%1 — %2").arg(fi.fileName(), fi.absolutePath()), path);
+        m_recentCombo->setItemData(m_recentCombo->count() - 1, path, Qt::ToolTipRole);
+    }
+}
+
+void MultiSelectFileDialog::onRecentActivated(int index)
+{
+    if (index <= 0) return;   // the placeholder row
+    const QString path = m_recentCombo->itemData(index).toString();
+    m_recentCombo->setCurrentIndex(0);   // reset so the same item can be re-picked
+    if (path.isEmpty()) return;
+
+    const QFileInfo fi(path);
+    if (!fi.exists()) return;
+
+    // Jump to the file's folder, then highlight the file itself.
+    setDirectory(fi.absolutePath());
+    selectFileInView(path);
+}
+
+void MultiSelectFileDialog::selectFileInView(const QString &filePath)
+{
+    // QFileSystemModel populates a freshly-rooted directory asynchronously, so the
+    // index may not exist yet. Try now, and once more when the directory finishes
+    // loading.
+    auto trySelect = [this, filePath]() -> bool {
+        const QModelIndex idx = m_model->index(filePath);
+        if (!idx.isValid()) return false;
+        m_tree->setCurrentIndex(idx);
+        m_tree->selectionModel()->select(
+            idx, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+        m_tree->scrollTo(idx);
+        onSelectionChanged();
+        return true;
+    };
+
+    if (trySelect()) return;
+
+    const QString wantDir = QDir::cleanPath(QFileInfo(filePath).absolutePath());
+    auto *conn = new QMetaObject::Connection;
+    *conn = connect(m_model, &QFileSystemModel::directoryLoaded, this,
+                    [this, filePath, wantDir, conn, trySelect](const QString &loaded) {
+        if (QDir::cleanPath(loaded) != wantDir) return;
+        trySelect();
+        QObject::disconnect(*conn);
+        delete conn;
+    });
 }
 
 void MultiSelectFileDialog::updateLocationBar()

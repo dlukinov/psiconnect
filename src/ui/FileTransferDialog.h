@@ -34,7 +34,7 @@ private:
     
     void startTransfer();
     void transferWorker();
-    FileAction checkFileExists(const QString &remotePath);
+    FileAction checkFileExists(const QString &remotePath, const QString &localPath);
 
     RFSV *m_fs;
     QStringList m_sources;
