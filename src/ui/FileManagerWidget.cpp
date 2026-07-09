@@ -1,6 +1,8 @@
 #include "FileManagerWidget.h"
 #include "core/ConnectionManager.h"
 #include "core/PlpConnection.h"
+#include "core/PdaProfile.h"
+#include "organizer/PsionText.h"
 #include "FileTransferDialog.h"
 #include "GetTransferDialog.h"
 #include "MultiSelectFileDialog.h"
@@ -10,6 +12,8 @@
 #include "drive.h"
 #include "Enum.h"
 
+#include <QComboBox>
+#include <QTextCodec>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
@@ -82,6 +86,16 @@ void FileManagerWidget::setupUi()
     toolbar->addWidget(m_deleteBtn);
     toolbar->addStretch();
 
+    // Filename code page: device filenames are single-byte on SIBO (and 8-bit on
+    // some EPOC locales), so non-ASCII names need the right code page to decode.
+    toolbar->addWidget(new QLabel(tr("Filename encoding:"), this));
+    m_codePageCombo = new QComboBox(this);
+    for (const auto &cp : PsionText::availableCodePages())
+        m_codePageCombo->addItem(cp.first, QString::fromLatin1(cp.second));
+    m_codePageCombo->setToolTip(tr("How to decode non-ASCII filenames from the device "
+                                   "(saved per profile)."));
+    toolbar->addWidget(m_codePageCombo);
+
     m_tree = new QTreeWidget(this);
     m_tree->setHeaderLabels({ tr("Name"), tr("Size"), tr("Modified"), tr("Attributes") });
     m_tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
@@ -126,12 +140,48 @@ void FileManagerWidget::setupUi()
     connect(m_getBtn,    &QPushButton::clicked, this, &FileManagerWidget::onGetFile);
     connect(m_putBtn,    &QPushButton::clicked, this, &FileManagerWidget::onPutFile);
     connect(m_deleteBtn, &QPushButton::clicked, this, &FileManagerWidget::onDeleteFile);
+    connect(m_codePageCombo, QOverload<int>::of(&QComboBox::activated),
+            this, &FileManagerWidget::onCodePageChanged);
+}
+
+void FileManagerWidget::onCodePageChanged(int index)
+{
+    m_codePage = m_codePageCombo->itemData(index).toString().toLatin1();
+    // Persist on the active device profile (saved via its modified() signal).
+    if (auto *profile = m_connectionManager->activeProfile())
+        profile->setFilenameCodePage(QString::fromLatin1(m_codePage));
+    refreshDrives();   // re-list with the new decoding
+}
+
+void FileManagerWidget::syncCodePageFromProfile()
+{
+    QString cp;
+    if (auto *profile = m_connectionManager->activeProfile())
+        cp = profile->filenameCodePage();
+    m_codePage = cp.toLatin1();
+    const QByteArray effective = m_codePage.isEmpty() ? QByteArrayLiteral("ISO-8859-1") : m_codePage;
+    const int idx = m_codePageCombo->findData(QString::fromLatin1(effective));
+    m_codePageCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+}
+
+QString FileManagerWidget::decodeDeviceName(const char *raw) const
+{
+    if (!raw) return QString();
+    // SIBO and EPOC filenames come over the link as 8-bit code-page bytes (never
+    // UTF-8), so default to Latin-1 (shows Western text correctly and is byte-
+    // preserving); the user selects the real page (e.g. Windows-1251) if needed.
+    const QByteArray cp = m_codePage.isEmpty() ? QByteArrayLiteral("ISO-8859-1") : m_codePage;
+    if (QTextCodec *codec = QTextCodec::codecForName(cp))
+        return codec->toUnicode(QByteArray(raw));
+    return QString::fromLatin1(raw);
 }
 
 void FileManagerWidget::onDeviceConnected()
 {
     m_refreshBtn->setEnabled(true);
     m_putBtn->setEnabled(true);
+    m_codePageCombo->setEnabled(true);
+    syncCodePageFromProfile();
     refreshDrives();
 }
 
@@ -208,22 +258,25 @@ void FileManagerWidget::populateDirectory(QTreeWidgetItem *parent, const QString
 
     PlpDir entries;
     const QString pattern = path + QLatin1String("*");
-    if (fs->dir(pattern.toStdString().c_str(), entries) != RFSV::E_PSI_GEN_NONE)
+    if (fs->dir(pattern.toLatin1().constData(), entries) != RFSV::E_PSI_GEN_NONE)
         return;
 
     for (auto entry : entries) {
         auto *item = new QTreeWidgetItem(parent);
-        const QString name = QString::fromStdString(entry.getName());
+        // Decode for the visible name; keep the device's raw bytes (byte-exact via
+        // Latin-1) for the stored path so Get/Delete address the right file.
+        const QString displayName = decodeDeviceName(entry.getName());
+        const QString rawName     = QString::fromLatin1(entry.getName());
         const bool isDir = entry.isDirectory();
-        item->setText(0, name);
+        item->setText(0, displayName);
         item->setText(1, isDir ? QStringLiteral("<DIR>") : QString::number(entry.getSize()));
         item->setText(2, formatModified(entry));
         item->setText(3, formatAttributes(entry.getAttr()));
         if (isDir) {
-            item->setData(0, Qt::UserRole + 1, path + name + QLatin1Char('\\'));
+            item->setData(0, Qt::UserRole + 1, path + rawName + QLatin1Char('\\'));
             item->addChild(new QTreeWidgetItem({ tr("Loading…") }));
         } else {
-            item->setData(0, Qt::UserRole + 1, path + name);
+            item->setData(0, Qt::UserRole + 1, path + rawName);
         }
     }
 }
@@ -244,7 +297,7 @@ void FileManagerWidget::onGetFile()
             this, tr("Save File As"), item->text(0));
         if (localPath.isEmpty()) return;
 
-        auto *dlg = new GetTransferDialog(fs, remotePath, localPath, false, this);
+        auto *dlg = new GetTransferDialog(fs, remotePath, localPath, false, m_codePage, this);
         dlg->exec();
         delete dlg;
         return;
@@ -255,13 +308,10 @@ void FileManagerWidget::onGetFile()
         this, tr("Select Destination Folder"), QStandardPaths::writableLocation(QStandardPaths::HomeLocation));
     if (localRoot.isEmpty()) return;
 
-    QString dirName = remotePath;
-    while (dirName.endsWith(QLatin1Char('\\'))) dirName.chop(1);
-    const int sep = dirName.lastIndexOf(QLatin1Char('\\'));
-    dirName = (sep >= 0) ? dirName.mid(sep + 1) : item->text(0);
-    const QString localBaseDir = QDir::cleanPath(localRoot + QLatin1Char('/') + dirName);
+    // Local destination folder = the selected item's decoded display name.
+    const QString localBaseDir = QDir::cleanPath(localRoot + QLatin1Char('/') + item->text(0));
 
-    auto *dlg = new GetTransferDialog(fs, remotePath, localBaseDir, true, this);
+    auto *dlg = new GetTransferDialog(fs, remotePath, localBaseDir, true, m_codePage, this);
     dlg->exec();
     delete dlg;
 }
@@ -350,7 +400,7 @@ void FileManagerWidget::onPutFile()
 
 void FileManagerWidget::launchTransferDialog(RFSV *fs, const QStringList &sources, const QString &destDir)
 {
-    auto *dlg = new FileTransferDialog(fs, sources, destDir, this);
+    auto *dlg = new FileTransferDialog(fs, sources, destDir, m_codePage, this);
     dlg->exec();
     delete dlg;
     // Refresh drives in case files were added
@@ -459,13 +509,15 @@ void FileManagerWidget::onDeleteFile()
     deleteRemoteDir = [fs, &deleteRemoteDir](const QString &dirPath) -> Enum<RFSV::errs> {
         PlpDir entries;
         const QString pattern = dirPath + QLatin1String("*");
-        Enum<RFSV::errs> err = fs->dir(pattern.toStdString().c_str(), entries);
+        Enum<RFSV::errs> err = fs->dir(pattern.toLatin1().constData(), entries);
         if (err != RFSV::E_PSI_GEN_NONE) {
             return err;
         }
 
         for (const auto &entry : entries) {
-            const QString name = QString::fromStdString(entry.getName());
+            // Byte-exact (Latin-1) names so remove()/rmdir() paths match the
+            // device's own bytes; display decoding must not apply here.
+            const QString name = QString::fromLatin1(entry.getName());
             if (name == QLatin1String(".") || name == QLatin1String("..")) {
                 continue;
             }
@@ -476,12 +528,12 @@ void FileManagerWidget::onDeleteFile()
                 if (err != RFSV::E_PSI_GEN_NONE) return err;
             } else {
                 const QString childFile = dirPath + name;
-                err = fs->remove(childFile.toStdString().c_str());
+                err = fs->remove(childFile.toLatin1().constData());
                 if (err != RFSV::E_PSI_GEN_NONE) return err;
             }
         }
 
-        return fs->rmdir(dirPath.toStdString().c_str());
+        return fs->rmdir(dirPath.toLatin1().constData());
     };
 
     int deletedCount = 0;
@@ -490,7 +542,7 @@ void FileManagerWidget::onDeleteFile()
         if (t.isDir) {
             err = deleteRemoteDir(t.path);
         } else {
-            err = fs->remove(t.path.toStdString().c_str());
+            err = fs->remove(t.path.toLatin1().constData());
         }
 
         if (err != RFSV::E_PSI_GEN_NONE) {

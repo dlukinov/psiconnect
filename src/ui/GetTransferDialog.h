@@ -2,6 +2,7 @@
 
 #include <QDialog>
 #include <QFutureWatcher>
+#include <QByteArray>
 #include <atomic>
 
 class RFSV;
@@ -18,6 +19,7 @@ public:
                       const QString &remoteSource,
                       const QString &localTarget,
                       bool isDirectory,
+                      const QByteArray &codePage = QByteArray(),
                       QWidget *parent = nullptr);
     ~GetTransferDialog() override;
 
@@ -39,6 +41,8 @@ private:
     };
 
     static int cpCallbackBridge(void *ctx, uint32_t total);
+    /** Decode a byte-exact (Latin-1) device name to Unicode via the code page. */
+    QString displayNameOf(const QString &byteExactName) const;
     bool buildQueue(QList<TransferItem> &queue, QStringList &localDirs, QString &error);
     bool scanRemoteDir(const QString &remoteDir,
                        const QString &localDir,
@@ -53,6 +57,7 @@ private:
     QString m_remoteSource;
     QString m_localTarget;
     bool m_isDirectory;
+    QByteArray m_codePage;   // QTextCodec name for decoding names (empty = Latin-1)
 
     QProgressBar *m_overallBar;
     QProgressBar *m_fileBar;

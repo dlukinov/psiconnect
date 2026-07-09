@@ -104,6 +104,14 @@ void PdaProfile::setLastPort(const QString &port) { m_lastPort = port; emit modi
 int PdaProfile::baudRate() const { return m_baudRate; }
 void PdaProfile::setBaudRate(int baud) { m_baudRate = baud; emit modified(); }
 
+QString PdaProfile::filenameCodePage() const { return m_filenameCodePage; }
+void PdaProfile::setFilenameCodePage(const QString &codePage)
+{
+    if (m_filenameCodePage == codePage) return;
+    m_filenameCodePage = codePage;
+    emit modified();
+}
+
 QDateTime PdaProfile::lastConnected() const { return m_lastConnected; }
 void PdaProfile::setLastConnected(const QDateTime &dt) { m_lastConnected = dt; emit modified(); }
 
@@ -142,6 +150,7 @@ QJsonObject PdaProfile::toJson() const
         { QStringLiteral("vaultPath"),     m_vaultPath },
         { QStringLiteral("lastPort"),      m_lastPort },
         { QStringLiteral("baudRate"),      m_baudRate },
+        { QStringLiteral("filenameCodePage"), m_filenameCodePage },
         { QStringLiteral("lastConnected"), m_lastConnected.toString(Qt::ISODate) },
         { QStringLiteral("lastSynced"),    m_lastSynced.toString(Qt::ISODate) },
         { QStringLiteral("backupDrives"), QJsonArray::fromStringList(m_backupDrives) },
@@ -161,6 +170,7 @@ void PdaProfile::fromJson(const QJsonObject &j)
     m_vaultPath    = j.value(QStringLiteral("vaultPath")).toString();
     m_lastPort     = j.value(QStringLiteral("lastPort")).toString();
     m_baudRate     = j.value(QStringLiteral("baudRate")).toInt(0);
+    m_filenameCodePage = j.value(QStringLiteral("filenameCodePage")).toString();
     m_lastConnected = QDateTime::fromString(
         j.value(QStringLiteral("lastConnected")).toString(), Qt::ISODate);
     m_lastSynced = QDateTime::fromString(

@@ -86,6 +86,14 @@ public:
     int baudRate() const;
     void setBaudRate(int baud);
 
+    /**
+     * QTextCodec name used to decode device filenames (e.g. "Windows-1251").
+     * Empty = UTF-8/Unicode default. Persisted per device because a Russian SIBO
+     * device stores names in a Cyrillic code page, etc.
+     */
+    QString filenameCodePage() const;
+    void setFilenameCodePage(const QString &codePage);
+
     QDateTime lastConnected() const;
     void setLastConnected(const QDateTime &dt);
 
@@ -119,6 +127,7 @@ private:
     QString m_vaultPath;
     QString m_lastPort;
     int     m_baudRate{0};
+    QString m_filenameCodePage;
     QDateTime m_lastConnected;
     QDateTime m_lastSynced;
     QStringList m_backupDrives;

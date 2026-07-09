@@ -11,6 +11,7 @@
 #include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QTextCodec>
 #include <QtConcurrent>
 
 static QString fileNameFromRemotePath(const QString &remotePath)
@@ -19,6 +20,17 @@ static QString fileNameFromRemotePath(const QString &remotePath)
     while (p.endsWith(QLatin1Char('\\'))) p.chop(1);
     const int idx = p.lastIndexOf(QLatin1Char('\\'));
     return (idx >= 0) ? p.mid(idx + 1) : p;
+}
+
+QString GetTransferDialog::displayNameOf(const QString &byteExactName) const
+{
+    // byteExactName holds the device bytes 1:1 (Latin-1). Recover the bytes and
+    // decode them with the profile's code page for a human-readable name.
+    const QByteArray bytes = byteExactName.toLatin1();
+    const QByteArray cp = m_codePage.isEmpty() ? QByteArrayLiteral("ISO-8859-1") : m_codePage;
+    if (QTextCodec *codec = QTextCodec::codecForName(cp))
+        return codec->toUnicode(bytes);
+    return byteExactName;
 }
 
 int GetTransferDialog::cpCallbackBridge(void *ctx, uint32_t total)
@@ -33,12 +45,14 @@ GetTransferDialog::GetTransferDialog(RFSV *fs,
                                      const QString &remoteSource,
                                      const QString &localTarget,
                                      bool isDirectory,
+                                     const QByteArray &codePage,
                                      QWidget *parent)
     : QDialog(parent)
     , m_fs(fs)
     , m_remoteSource(remoteSource)
     , m_localTarget(localTarget)
     , m_isDirectory(isDirectory)
+    , m_codePage(codePage)
     , m_overallBar(new QProgressBar(this))
     , m_fileBar(new QProgressBar(this))
     , m_statusLabel(new QLabel(this))
@@ -131,7 +145,8 @@ bool GetTransferDialog::scanRemoteDir(const QString &remoteDir,
 {
     PlpDir entries;
     const QString pattern = remoteDir + QLatin1String("*");
-    const Enum<RFSV::errs> err = m_fs->dir(pattern.toStdString().c_str(), entries);
+    // Device paths are byte-exact (Latin-1 round-trips each device byte 1:1).
+    const Enum<RFSV::errs> err = m_fs->dir(pattern.toLatin1().constData(), entries);
     if (err != RFSV::E_PSI_GEN_NONE) {
         error = tr("Failed to list %1: %2").arg(remoteDir, QString::fromStdString(err.toString()));
         return false;
@@ -142,23 +157,24 @@ bool GetTransferDialog::scanRemoteDir(const QString &remoteDir,
     for (const auto &entry : entries) {
         if (m_cancelFlag.load()) return false;
 
-        const QString name = QString::fromStdString(entry.getName());
+        const QString name = QString::fromLatin1(entry.getName());   // device (byte-exact)
         if (name == QLatin1String(".") || name == QLatin1String("..")) continue;
+        const QString disp = displayNameOf(name);                    // host + display
 
         const bool isDir = (entry.getAttr() & RFSV::PSI_A_DIR) != 0;
         if (isDir) {
             const QString childRemote = remoteDir + name + QLatin1Char('\\');
-            const QString childLocal = QDir::cleanPath(localDir + QLatin1Char('/') + name);
-            const QString childDisplay = displayPrefix + name + QLatin1Char('/');
+            const QString childLocal = QDir::cleanPath(localDir + QLatin1Char('/') + disp);
+            const QString childDisplay = displayPrefix + disp + QLatin1Char('/');
             if (!scanRemoteDir(childRemote, childLocal, childDisplay, queue, localDirs, error)) {
                 return false;
             }
         } else {
             TransferItem item;
             item.remote = remoteDir + name;
-            item.local = QDir::cleanPath(localDir + QLatin1Char('/') + name);
+            item.local = QDir::cleanPath(localDir + QLatin1Char('/') + disp);
             item.size = entry.getSize();
-            item.displayName = displayPrefix + name;
+            item.displayName = displayPrefix + disp;
             queue.append(item);
         }
     }
@@ -170,7 +186,7 @@ bool GetTransferDialog::buildQueue(QList<TransferItem> &queue, QStringList &loca
 {
     if (!m_isDirectory) {
         PlpDirent e;
-        const Enum<RFSV::errs> attrErr = m_fs->fgeteattr(m_remoteSource.toStdString().c_str(), e);
+        const Enum<RFSV::errs> attrErr = m_fs->fgeteattr(m_remoteSource.toLatin1().constData(), e);
         if (attrErr != RFSV::E_PSI_GEN_NONE) {
             error = tr("Failed to inspect %1: %2").arg(m_remoteSource, QString::fromStdString(attrErr.toString()));
             return false;
@@ -179,13 +195,13 @@ bool GetTransferDialog::buildQueue(QList<TransferItem> &queue, QStringList &loca
         item.remote = m_remoteSource;
         item.local = m_localTarget;
         item.size = e.getSize();
-        item.displayName = fileNameFromRemotePath(m_remoteSource);
+        item.displayName = displayNameOf(fileNameFromRemotePath(m_remoteSource));
         queue.append(item);
         localDirs.append(QFileInfo(m_localTarget).absolutePath());
         return true;
     }
 
-    const QString displayRoot = fileNameFromRemotePath(m_remoteSource) + QLatin1Char('/');
+    const QString displayRoot = displayNameOf(fileNameFromRemotePath(m_remoteSource)) + QLatin1Char('/');
     return scanRemoteDir(m_remoteSource, m_localTarget, displayRoot, queue, localDirs, error);
 }
 
@@ -233,8 +249,9 @@ void GetTransferDialog::transferWorker()
         m_currentFileTotal = item.size;
         m_currentFileTransferred = 0;
 
-        const Enum<RFSV::errs> err = m_fs->copyFromPsion(item.remote.toStdString().c_str(),
-                                                          item.local.toStdString().c_str(),
+        // Source is a device path (byte-exact Latin-1); destination is a host path.
+        const Enum<RFSV::errs> err = m_fs->copyFromPsion(item.remote.toLatin1().constData(),
+                                                          item.local.toLocal8Bit().constData(),
                                                           this,
                                                           &GetTransferDialog::cpCallbackBridge);
         if (err != RFSV::E_PSI_GEN_NONE) {

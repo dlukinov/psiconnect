@@ -16,6 +16,7 @@
 #include <QFileInfo>
 #include <QDateTime>
 #include <QLocale>
+#include <QTextCodec>
 #include <QDirIterator>
 #include <QMessageBox>
 
@@ -30,11 +31,29 @@ static int cpCallbackBridge(void *ctx, uint32_t total)
     return dlg->isCancelled() ? 0 : 1;
 }
 
-FileTransferDialog::FileTransferDialog(RFSV *fs, const QStringList &sources, const QString &destDir, QWidget *parent)
+QString FileTransferDialog::encodeDeviceName(const QString &hostName) const
+{
+    const QByteArray cp = m_codePage.isEmpty() ? QByteArrayLiteral("ISO-8859-1") : m_codePage;
+    QTextCodec *codec = QTextCodec::codecForName(cp);
+    const QByteArray bytes = codec ? codec->fromUnicode(hostName) : hostName.toLatin1();
+    return QString::fromLatin1(bytes);   // byte-exact device path component
+}
+
+QString FileTransferDialog::decodeDeviceName(const QString &byteExactName) const
+{
+    const QByteArray cp = m_codePage.isEmpty() ? QByteArrayLiteral("ISO-8859-1") : m_codePage;
+    if (QTextCodec *codec = QTextCodec::codecForName(cp))
+        return codec->toUnicode(byteExactName.toLatin1());
+    return byteExactName;
+}
+
+FileTransferDialog::FileTransferDialog(RFSV *fs, const QStringList &sources, const QString &destDir,
+                                       const QByteArray &codePage, QWidget *parent)
     : QDialog(parent)
     , m_fs(fs)
     , m_sources(sources)
     , m_destDir(destDir)
+    , m_codePage(codePage)
     , m_watcher(new QFutureWatcher<void>(this))
     , m_cancelFlag(false)
     , m_totalBytes(0)
@@ -207,15 +226,16 @@ void FileTransferDialog::transferWorker()
             // For a directory, preserve its name in the remote path
             // e.g., /home/user/docs -> M:\Documents\docs\<files inside>
             const QString dirName = sfi.fileName();
-            const QString destWithDirName = m_destDir + dirName + QLatin1Char('\\');
-            
+            const QString destWithDirName = m_destDir + encodeDeviceName(dirName) + QLatin1Char('\\');
+
             QDirIterator it(src, QDir::Files, QDirIterator::Subdirectories);
             while (it.hasNext()) {
                 it.next();
                 const QString lp = it.filePath();
-                // Get path relative to the selected directory
+                // Get path relative to the selected directory, then encode each host
+                // name to device code-page bytes (backslashes/ASCII pass through).
                 const QString relative = QDir(src).relativeFilePath(lp).replace(QLatin1Char('/'), QLatin1Char('\\'));
-                QString remote = destWithDirName + relative;
+                QString remote = destWithDirName + encodeDeviceName(relative);
                 FilePair f;
                 f.local = lp;
                 f.remote = remote;
@@ -223,7 +243,7 @@ void FileTransferDialog::transferWorker()
                 queue.append(f);
             }
         } else if (sfi.isFile()) {
-            QString remote = m_destDir + sfi.fileName();
+            QString remote = m_destDir + encodeDeviceName(sfi.fileName());
             FilePair f;
             f.local = src;
             f.remote = remote;
@@ -258,7 +278,7 @@ void FileTransferDialog::transferWorker()
     // Create all directories before starting file copies
     for (const QString &d : dirs) {
         if (m_cancelFlag.load()) return;
-        const Enum<RFSV::errs> r = m_fs->mkdir(d.toStdString().c_str());
+        const Enum<RFSV::errs> r = m_fs->mkdir(d.toLatin1().constData());
         Q_UNUSED(r);  // mkdir succeeds even if dir already exists
     }
 
@@ -305,8 +325,9 @@ void FileTransferDialog::transferWorker()
         m_currentFileTotal = fp.size;
         m_currentFileTransferred = 0;
 
-        const Enum<RFSV::errs> err = m_fs->copyToPsion(fp.local.toStdString().c_str(),
-                                                      fp.remote.toStdString().c_str(),
+        // Source is a host path; destination is a device path (byte-exact Latin-1).
+        const Enum<RFSV::errs> err = m_fs->copyToPsion(fp.local.toLocal8Bit().constData(),
+                                                      fp.remote.toLatin1().constData(),
                                                       this, &cpCallbackBridge);
 
         if (err != RFSV::E_PSI_GEN_NONE) {
@@ -327,7 +348,7 @@ FileTransferDialog::FileAction FileTransferDialog::checkFileExists(const QString
     // fgeteattr gives us existence *and* the size/mtime in one round-trip, so we
     // can show the user a side-by-side comparison of the two files.
     PlpDirent entry;
-    const Enum<RFSV::errs> err = m_fs->fgeteattr(remotePath.toStdString().c_str(), entry);
+    const Enum<RFSV::errs> err = m_fs->fgeteattr(remotePath.toLatin1().constData(), entry);
     if (err != RFSV::E_PSI_GEN_NONE) {
         // Doesn't exist (or can't be stat'd) — nothing to overwrite, just upload.
         return Replace;
@@ -364,7 +385,7 @@ FileTransferDialog::FileAction FileTransferDialog::checkFileExists(const QString
             "<tr><td><b>Size</b></td><td>%2</td><td>%3</td></tr>"
             "<tr><td><b>Modified</b></td><td>%4</td><td>%5</td></tr>"
             "</table><br>Replace the file on the device?")
-            .arg(remotePath.toHtmlEscaped(),
+            .arg(decodeDeviceName(remotePath).toHtmlEscaped(),
                  fmtSize(remoteSize), fmtSize(localSize),
                  fmtTime(remoteMTime, remoteNewer), fmtTime(localMTime, localNewer));
 

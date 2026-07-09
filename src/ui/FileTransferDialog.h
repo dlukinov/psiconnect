@@ -2,6 +2,7 @@
 
 #include <QDialog>
 #include <QFutureWatcher>
+#include <QByteArray>
 #include <atomic>
 
 class RFSV;
@@ -14,7 +15,8 @@ class FileTransferDialog : public QDialog
     Q_OBJECT
 
 public:
-    FileTransferDialog(RFSV *fs, const QStringList &sources, const QString &destDir, QWidget *parent = nullptr);
+    FileTransferDialog(RFSV *fs, const QStringList &sources, const QString &destDir,
+                       const QByteArray &codePage = QByteArray(), QWidget *parent = nullptr);
     ~FileTransferDialog() override;
 
     bool isCancelled() const { return m_cancelFlag.load(); }
@@ -36,9 +38,15 @@ private:
     void transferWorker();
     FileAction checkFileExists(const QString &remotePath, const QString &localPath);
 
+    /** Host Unicode name -> device code-page bytes, held byte-exact as Latin-1. */
+    QString encodeDeviceName(const QString &hostName) const;
+    /** Byte-exact (Latin-1) device name -> Unicode for display. */
+    QString decodeDeviceName(const QString &byteExactName) const;
+
     RFSV *m_fs;
     QStringList m_sources;
     QString m_destDir;
+    QByteArray m_codePage;   // QTextCodec name (empty = Latin-1)
 
     QProgressBar *m_overallBar;
     QProgressBar *m_fileBar;

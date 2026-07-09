@@ -2,6 +2,7 @@
 
 #include <QWidget>
 #include <QList>
+#include <QByteArray>
 
 class ConnectionManager;
 class RFSV;
@@ -12,6 +13,7 @@ class QTreeWidgetItem;
 class QPushButton;
 class QLabel;
 class QProgressBar;
+class QComboBox;
 QT_END_NAMESPACE
 
 /**
@@ -34,9 +36,15 @@ private slots:
     void onGetFile();
     void onPutFile();
     void onDeleteFile();
+    void onCodePageChanged(int index);
 
 private:
     void setupUi();
+
+    /** Decode a raw device filename using the active profile's code page. */
+    QString decodeDeviceName(const char *raw) const;
+    /** Load the active profile's filename code page into the toolbar picker. */
+    void syncCodePageFromProfile();
     void populateDrive(QTreeWidgetItem *driveItem, const QString &driveLetter);
     void populateDirectory(QTreeWidgetItem *parent, const QString &path);
 
@@ -65,6 +73,8 @@ private:
     QPushButton  *m_deleteBtn;
     QLabel       *m_statusLabel;
     QProgressBar *m_progressBar;
+    QComboBox    *m_codePageCombo;
+    QByteArray    m_codePage;   // QTextCodec name; empty = UTF-8 (default)
     // Transfer dialog exists separately to run async transfers
     void launchTransferDialog(RFSV *fs, const QStringList &sources, const QString &destDir);
 };
