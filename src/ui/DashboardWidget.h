@@ -34,6 +34,9 @@ public:
     void onDeviceConnected(PdaProfile *profile);
     void onDeviceDisconnected();
 
+    /** The profile currently highlighted in the dashboard list (nullptr if none). */
+    PdaProfile* selectedProfile() const;
+
 signals:
     void connectRequested(PdaProfile *profile, const QString &port);
     void disconnectRequested();
@@ -56,7 +59,6 @@ private slots:
 private:
     void setupUi();
     void fetchDeviceInfo();
-    PdaProfile* selectedProfile() const;
 
     ProfileManager    *m_profileManager;
     ConnectionManager *m_connectionManager;

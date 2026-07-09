@@ -20,6 +20,7 @@
 #include <QApplication>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QLabel>
 #include <QListWidget>
 #include <QMenu>
@@ -39,6 +40,7 @@ MainWindow::MainWindow(QWidget *parent)
     , m_appLibrary(new AppLibrary(this))
 {
     setWindowTitle(tr("PsiConnect"));
+    setWindowIcon(QIcon(QStringLiteral(":/icons/psiconnect.svg")));
     setMinimumSize(900, 600);
     resize(1100, 700);
 
@@ -49,6 +51,9 @@ MainWindow::MainWindow(QWidget *parent)
     setupActions();
     setupStatusBar();
     connectBackend();
+
+    // Reflect the initially-selected profile's platform (Organizer off on EPOC).
+    updateOrganizerAvailability(m_dashboardWidget->selectedProfile());
 
     m_deviceDetector->start();
 }
@@ -79,16 +84,18 @@ void MainWindow::setupUi()
         "QListWidget::item:selected { background: #3d6faf; color: white; }"
         "QListWidget::item:hover:!selected { background: #3a3a3a; }"));
 
-    const QStringList pages {
-        tr("Dashboard"),
-        tr("File Manager"),
-        tr("Organizer"),
-        tr("App Manager"),
-        tr("App Store"),
-        tr("Logs"),
+    struct SidebarPage { QString label; QString icon; };
+    const QList<SidebarPage> pages {
+        { tr("Dashboard"),    QStringLiteral(":/icons/dashboard.svg") },
+        { tr("File Manager"), QStringLiteral(":/icons/files.svg")     },
+        { tr("Organizer"),    QStringLiteral(":/icons/organizer.svg") },
+        { tr("App Manager"),  QStringLiteral(":/icons/apps.svg")      },
+        { tr("App Store"),    QStringLiteral(":/icons/store.svg")     },
+        { tr("Logs"),         QStringLiteral(":/icons/logs.svg")      },
     };
-    for (const auto &p : pages)
-        m_sidebar->addItem(p);
+    m_sidebar->setIconSize(QSize(20, 20));
+    for (const auto &pg : pages)
+        new QListWidgetItem(QIcon(pg.icon), pg.label, m_sidebar);
     m_sidebar->setCurrentRow(0);
 
     // ── Content stack ─────────────────────────────────────────────────────────
@@ -129,8 +136,10 @@ void MainWindow::setupUi()
     // organizer data offline.
     connect(m_dashboardWidget, &DashboardWidget::profileSelected, this,
             [this](PdaProfile *p) {
-                if (!m_connectionManager->isConnected())
+                if (!m_connectionManager->isConnected()) {
+                    updateOrganizerAvailability(p);
                     m_organizerWidget->showProfile(p);
+                }
             });
 
         connect(LogBridge::instance(), &LogBridge::lineReady,
@@ -244,6 +253,31 @@ void MainWindow::updateNcpdIndicator()
     m_ncpdLabel->setToolTip(tip);
 }
 
+void MainWindow::updateOrganizerAvailability(PdaProfile *profile)
+{
+    // Organizer sync/browse only supports SIBO (Series 3). Disable the tab for
+    // EPOC (Series 5/5mx) devices so users aren't offered a feature that can't
+    // read their data. Row index matches the "Organizer" entry in setupUi().
+    constexpr int kOrganizerPage = 2;
+    QListWidgetItem *item = m_sidebar->item(kOrganizerPage);
+    if (!item) return;
+
+    const bool epoc = profile && profile->platform() == PsionPlatform::EPOC;
+
+    Qt::ItemFlags f = item->flags();
+    if (epoc) f &= ~(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    else      f |=  (Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    item->setFlags(f);
+    item->setToolTip(epoc
+        ? tr("Organizer is not available for EPOC (Series 5) devices.")
+        : QString());
+
+    // If the Organizer page is showing when it gets disabled, fall back to the
+    // Dashboard so the user isn't left on a now-unreachable page.
+    if (epoc && m_stack->currentIndex() == kOrganizerPage)
+        m_sidebar->setCurrentRow(0);
+}
+
 void MainWindow::connectBackend()
 {
     connect(m_deviceDetector, &DeviceDetector::deviceArrived,
@@ -280,6 +314,7 @@ void MainWindow::onDeviceConnected(PdaProfile *profile)
     m_actConnect->setEnabled(false);
     m_actDisconnect->setEnabled(true);
     updateNcpdIndicator();
+    updateOrganizerAvailability(profile);
     m_dashboardWidget->onDeviceConnected(profile);
     m_fileManagerWidget->onDeviceConnected();
     m_organizerWidget->onDeviceConnected();
@@ -292,6 +327,7 @@ void MainWindow::onDeviceDisconnected()
     m_actConnect->setEnabled(true);
     m_actDisconnect->setEnabled(false);
     updateNcpdIndicator();
+    updateOrganizerAvailability(m_dashboardWidget->selectedProfile());
     m_dashboardWidget->onDeviceDisconnected();
     m_fileManagerWidget->onDeviceDisconnected();
     m_organizerWidget->onDeviceDisconnected();

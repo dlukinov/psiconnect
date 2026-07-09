@@ -61,6 +61,8 @@ private:
     void setupStatusBar();
     void updateProfileMenu();
     void updateNcpdIndicator();
+    /** Enable/disable the Organizer tab for the given profile (disabled on EPOC). */
+    void updateOrganizerAvailability(PdaProfile *profile);
     void connectBackend();
 
     // Backend

@@ -1,7 +1,12 @@
 <!DOCTYPE RCC><RCC version="1.0">
 <qresource prefix="/icons">
-    <!-- Add icon files here as they are created -->
-    <!-- Example: <file>icons/psion3.svg</file> -->
+    <file alias="dashboard.svg">icons/dashboard.svg</file>
+    <file alias="files.svg">icons/files.svg</file>
+    <file alias="organizer.svg">icons/organizer.svg</file>
+    <file alias="apps.svg">icons/apps.svg</file>
+    <file alias="store.svg">icons/store.svg</file>
+    <file alias="logs.svg">icons/logs.svg</file>
+    <file alias="psiconnect.svg">icons/psiconnect.svg</file>
 </qresource>
 <qresource prefix="/server">
     <!-- SIBO remote command server image (bin/SYS$RPCS.IMG), embedded into the

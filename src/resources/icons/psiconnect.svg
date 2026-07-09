@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect x="4" y="4" width="56" height="56" rx="13" fill="#2f6fb0"/>
+  <!-- handheld body -->
+  <rect x="17" y="9" width="30" height="46" rx="5" fill="#1f4e80"/>
+  <!-- screen -->
+  <rect x="21" y="13.5" width="22" height="18" rx="2" fill="#bfe3ff"/>
+  <!-- connectivity waves on the screen -->
+  <g fill="none" stroke="#2f6fb0" stroke-width="2.4" stroke-linecap="round">
+    <path d="M26 25.5a8 8 0 0 1 12 0"/>
+    <path d="M29.5 22.4a3.6 3.6 0 0 1 5 0"/>
+  </g>
+  <circle cx="32" cy="28.4" r="1.7" fill="#2f6fb0"/>
+  <!-- keyboard -->
+  <g fill="#cfe3f5">
+    <circle cx="24" cy="39.5" r="2"/><circle cx="32" cy="39.5" r="2"/><circle cx="40" cy="39.5" r="2"/>
+    <circle cx="24" cy="46.5" r="2"/><circle cx="32" cy="46.5" r="2"/><circle cx="40" cy="46.5" r="2"/>
+  </g>
+</svg>

@@ -1,5 +1,6 @@
 #include <QApplication>
 #include <QByteArray>
+#include <QIcon>
 #include <QSocketNotifier>
 #include <QStyleFactory>
 #include <QProcessEnvironment>
@@ -59,6 +60,7 @@ int main(int argc, char *argv[])
     app.setApplicationVersion(QStringLiteral("0.1.0"));
     app.setOrganizationName(QStringLiteral("PsiConnect"));
     app.setOrganizationDomain(QStringLiteral("psiconnect.local"));
+    app.setWindowIcon(QIcon(QStringLiteral(":/icons/psiconnect.svg")));
 
 #ifdef Q_OS_UNIX
     installUnixSignalHandlers();
