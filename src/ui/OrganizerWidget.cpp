@@ -982,6 +982,23 @@ void OrganizerWidget::onSyncOrganizer()
 
     const bool isSibo = (profile->platform() == PsionPlatform::SIBO);
 
+    // EPOC (Series 5/5mx) organizer sync is NOT implemented and is disabled to
+    // protect device data. The EpocParser reads/writes a fabricated format that
+    // does not match real EPOC files (Contacts.cdb is a DBMS/permanent file
+    // store; Agenda lives at C:\Documents\Agenda in its own format), and the
+    // push step would upload empty fabricated files over the real Contacts.cdb.
+    // Refuse the whole operation rather than risk overwriting the user's data.
+    if (!isSibo) {
+        QMessageBox::warning(this, tr("Organizer Sync"),
+            tr("Organizer sync is not yet supported for EPOC (Series 5/5mx) devices, "
+               "so it has been disabled to protect your device data.\n\n"
+               "The current build cannot read the real Contacts/Agenda files, and "
+               "syncing would have overwritten them with empty files. SIBO (Series 3) "
+               "sync is unaffected."));
+        m_statusLabel->setText(tr("Organizer sync is not available for EPOC devices yet."));
+        return;
+    }
+
     // SIBO Agenda documents live in the \AGN directory with a .AGN extension and
     // are user-named, so the file must be discovered rather than assumed. (The
     // \DAT\*.DBF convention is for the Data app's contacts database, not Agenda.)
