@@ -66,20 +66,37 @@ FileTransferDialog::FileTransferDialog(RFSV *fs, const QStringList &sources, con
 {
     setWindowTitle(tr("Transferring files"));
     setModal(true);
-    resize(480, 160);
+    resize(540, 190);
 
     auto *root = new QVBoxLayout(this);
     m_statusLabel = new QLabel(this);
     m_overallBar = new QProgressBar(this);
     m_fileBar = new QProgressBar(this);
+    m_overallBytesLabel = new QLabel(this);
+    m_fileBytesLabel = new QLabel(this);
     m_cancelBtn = new QPushButton(tr("Cancel"), this);
 
     m_overallBar->setRange(0, 100);
     m_fileBar->setRange(0, 100);
+    for (QLabel *l : { m_overallBytesLabel, m_fileBytesLabel }) {
+        l->setMinimumWidth(150);
+        l->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    }
 
     root->addWidget(m_statusLabel);
-    root->addWidget(m_overallBar);
-    root->addWidget(m_fileBar);
+
+    auto *overallRow = new QHBoxLayout;
+    overallRow->addWidget(new QLabel(tr("Overall:"), this));
+    overallRow->addWidget(m_overallBar, 1);
+    overallRow->addWidget(m_overallBytesLabel);
+    root->addLayout(overallRow);
+
+    auto *fileRow = new QHBoxLayout;
+    fileRow->addWidget(new QLabel(tr("File:"), this));
+    fileRow->addWidget(m_fileBar, 1);
+    fileRow->addWidget(m_fileBytesLabel);
+    root->addLayout(fileRow);
+
     root->addStretch();
     root->addWidget(m_cancelBtn, 0, Qt::AlignRight);
 
@@ -104,42 +121,38 @@ void FileTransferDialog::onCancelClicked()
     m_cancelBtn->setEnabled(false);
 }
 
-void FileTransferDialog::onChunkProgress(qulonglong delta)
+static QString bytesText(qulonglong done, qulonglong total)
 {
-    // The plptools callback provides cumulative bytes for current file.
-    // We map it to per-file and overall progress.
-    m_currentFileTransferred = delta;
-    if (m_currentFileTotal > 0) {
-        const int v = int((m_currentFileTransferred * 100) / m_currentFileTotal);
-        QMetaObject::invokeMethod(m_fileBar, "setValue", Qt::QueuedConnection, Q_ARG(int, v));
-    }
-    const qulonglong overall = m_transferredBytes + m_currentFileTransferred;
-    if (m_totalBytes > 0) {
-        const int ov = int((overall * 100) / m_totalBytes);
-        QMetaObject::invokeMethod(m_overallBar, "setValue", Qt::QueuedConnection, Q_ARG(int, ov));
-    }
+    const QLocale loc;
+    return loc.formattedDataSize(static_cast<qint64>(done))
+         + QStringLiteral(" / ")
+         + loc.formattedDataSize(static_cast<qint64>(total));
 }
 
-void FileTransferDialog::onStartFile(const QString &remoteName, qulonglong fileSize, int index)
+void FileTransferDialog::updateProgressUi()
 {
-    m_currentFileTotal = fileSize;
-    m_currentFileTransferred = 0;
-    m_statusLabel->setText(tr("Uploading %1 (%2/%3)").arg(remoteName).arg(index).arg(m_totalFiles));
-    QMetaObject::invokeMethod(m_fileBar, "setValue", Qt::QueuedConnection, Q_ARG(int, 0));
+    // Runs on the worker thread. All accounting lives here (single thread), and
+    // every UI touch is posted queued — so nothing races and no stale value can
+    // land after onTransferFinished sets the final 100%.
+    const qulonglong overallDone = m_transferredBytes + m_currentFileTransferred;
+    const int filePct    = (m_currentFileTotal > 0)
+                           ? int((m_currentFileTransferred * 100) / m_currentFileTotal) : 0;
+    const int overallPct = (m_totalBytes > 0)
+                           ? int((overallDone * 100) / m_totalBytes) : 0;
+
+    QMetaObject::invokeMethod(m_fileBar, "setValue", Qt::QueuedConnection, Q_ARG(int, filePct));
+    QMetaObject::invokeMethod(m_overallBar, "setValue", Qt::QueuedConnection, Q_ARG(int, overallPct));
+    QMetaObject::invokeMethod(m_fileBytesLabel, "setText", Qt::QueuedConnection,
+                              Q_ARG(QString, bytesText(m_currentFileTransferred, m_currentFileTotal)));
+    QMetaObject::invokeMethod(m_overallBytesLabel, "setText", Qt::QueuedConnection,
+                              Q_ARG(QString, bytesText(overallDone, m_totalBytes)));
 }
 
-void FileTransferDialog::onFileCompleted(const QString &remoteName)
+void FileTransferDialog::onChunkProgress(qulonglong cumulativeForCurrentFile)
 {
-    Q_UNUSED(remoteName);
-    m_filesCompleted++;
-    m_transferredBytes += m_currentFileTotal;
-    m_currentFileTotal = 0;
-    m_currentFileTransferred = 0;
-    // update overall bar
-    if (m_totalBytes > 0) {
-        const int ov = int((m_transferredBytes * 100) / m_totalBytes);
-        QMetaObject::invokeMethod(m_overallBar, "setValue", Qt::QueuedConnection, Q_ARG(int, ov));
-    }
+    // The plptools callback provides cumulative bytes for the current file.
+    m_currentFileTransferred = cumulativeForCurrentFile;
+    updateProgressUi();
 }
 
 void FileTransferDialog::showError(const QString &msg)
@@ -149,14 +162,20 @@ void FileTransferDialog::showError(const QString &msg)
 
 void FileTransferDialog::onTransferFinished()
 {
+    // If the user chose Cancel at an overwrite prompt, don't make them dismiss a
+    // progress dialog — just close it.
+    if (m_abortedInDialog) {
+        reject();
+        return;
+    }
+
     if (isCancelled()) {
         m_statusLabel->setText(tr("Transfer cancelled."));
     } else {
-        m_transferredBytes = m_totalBytes;
-        m_currentFileTotal = 0;
-        m_currentFileTransferred = 0;
         m_overallBar->setValue(100);
         m_fileBar->setValue(100);
+        m_overallBytesLabel->setText(bytesText(m_totalBytes, m_totalBytes));
+        m_fileBytesLabel->clear();
         m_statusLabel->setText(tr("Transfer complete."));
     }
     m_cancelBtn->setText(tr("Close"));
@@ -301,29 +320,30 @@ void FileTransferDialog::transferWorker()
             // Skipped files still count toward overall operation progress.
             m_filesCompleted++;
             m_transferredBytes += fp.size;
-            if (m_totalBytes > 0) {
-                const int ov = int((m_transferredBytes * 100) / m_totalBytes);
-                QMetaObject::invokeMethod(m_overallBar, "setValue", Qt::QueuedConnection, Q_ARG(int, ov));
-            }
+            m_currentFileTotal = 0;
+            m_currentFileTransferred = 0;
+            updateProgressUi();
             index++;
             if (action == SkipAll) m_fileActionOverride = SkipAll;
             continue;
         }
         if (action == Cancel) {
+            m_abortedInDialog = true;    // user cancelled at the overwrite prompt
             m_cancelFlag.store(true);
             break;
         }
         if (action == ReplaceAll) {
             m_fileActionOverride = ReplaceAll;
         }
-        
-        const QString remoteName = QFileInfo(fp.local).fileName();
-        QMetaObject::invokeMethod(this, [this, remoteName, fp, index]() {
-            onStartFile(remoteName, fp.size, index);
-        }, Qt::QueuedConnection);
+
+        // Status line (the local host name is human-readable). Posted queued.
+        const QString label = tr("Uploading %1 (%2/%3)")
+                                  .arg(QFileInfo(fp.local).fileName()).arg(index).arg(m_totalFiles);
+        QMetaObject::invokeMethod(m_statusLabel, "setText", Qt::QueuedConnection, Q_ARG(QString, label));
 
         m_currentFileTotal = fp.size;
         m_currentFileTransferred = 0;
+        updateProgressUi();          // reset the file bar / show 0 of size
 
         // Source is a host path; destination is a device path (byte-exact Latin-1).
         const Enum<RFSV::errs> err = m_fs->copyToPsion(fp.local.toLocal8Bit().constData(),
@@ -331,13 +351,17 @@ void FileTransferDialog::transferWorker()
                                                       this, &cpCallbackBridge);
 
         if (err != RFSV::E_PSI_GEN_NONE) {
-            const QString msg = tr("Failed to upload %1: %2").arg(fp.local).arg(QString::fromStdString(err.toString()));
+            const QString msg = tr("Failed to upload %1: %2").arg(fp.local, QString::fromStdString(err.toString()));
             QMetaObject::invokeMethod(this, [this, msg]() { showError(msg); }, Qt::QueuedConnection);
             break;
         }
 
-        const QString remote = fp.remote;
-        QMetaObject::invokeMethod(this, [this, remote]() { onFileCompleted(remote); }, Qt::QueuedConnection);
+        // Commit the completed file's bytes (worker-thread accounting only).
+        m_filesCompleted++;
+        m_transferredBytes += fp.size;
+        m_currentFileTotal = 0;
+        m_currentFileTransferred = 0;
+        updateProgressUi();
         index++;
     }
 }

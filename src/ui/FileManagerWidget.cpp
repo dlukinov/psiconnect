@@ -76,8 +76,8 @@ void FileManagerWidget::setupUi()
 
     auto *toolbar = new QHBoxLayout;
     m_refreshBtn = new QPushButton(tr("Refresh"), this);
-    m_getBtn     = new QPushButton(tr("Get (copy to PC)"), this);
-    m_putBtn     = new QPushButton(tr("Put (copy to PDA)"), this);
+    m_getBtn     = new QPushButton(tr("Download"), this);
+    m_putBtn     = new QPushButton(tr("Upload"), this);
     m_deleteBtn  = new QPushButton(tr("Delete"), this);
 
     toolbar->addWidget(m_refreshBtn);

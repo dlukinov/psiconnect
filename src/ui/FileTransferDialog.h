@@ -23,8 +23,6 @@ public:
 
 public slots:
     void onChunkProgress(qulonglong delta);
-    void onStartFile(const QString &remoteName, qulonglong fileSize, int index);
-    void onFileCompleted(const QString &remoteName);
     void showError(const QString &msg);
 
 private slots:
@@ -33,9 +31,11 @@ private slots:
 
 private:
     enum FileAction { Skip, Replace, SkipAll, ReplaceAll, Cancel };
-    
+
     void startTransfer();
     void transferWorker();
+    /** Post per-file and overall progress (bars + byte counts) from the worker. */
+    void updateProgressUi();
     FileAction checkFileExists(const QString &remotePath, const QString &localPath);
 
     /** Host Unicode name -> device code-page bytes, held byte-exact as Latin-1. */
@@ -51,6 +51,8 @@ private:
     QProgressBar *m_overallBar;
     QProgressBar *m_fileBar;
     QLabel *m_statusLabel;
+    QLabel *m_overallBytesLabel;
+    QLabel *m_fileBytesLabel;
     QPushButton *m_cancelBtn;
     QFutureWatcher<void> *m_watcher;
 
@@ -62,4 +64,5 @@ private:
     int m_totalFiles;
     int m_filesCompleted;
     FileAction m_fileActionOverride;  // For "Replace All" / "Skip All"
+    bool m_abortedInDialog{false};    // user chose Cancel at an overwrite prompt
 };
