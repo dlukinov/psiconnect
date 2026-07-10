@@ -48,6 +48,10 @@ private:
     void populateDrive(QTreeWidgetItem *driveItem, const QString &driveLetter);
     void populateDirectory(QTreeWidgetItem *parent, const QString &path);
 
+    /** Expand to and select a remote directory path (e.g. to restore the upload
+        destination after a refresh). No-op if the path no longer exists. */
+    void selectRemoteDir(QString destDir);
+
     /**
      * Return the Psion remote directory to use as upload destination.
      * Derived from the currently selected tree item:

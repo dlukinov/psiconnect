@@ -14,6 +14,8 @@
 #include <QLabel>
 #include <QFileInfo>
 #include <QDir>
+#include <QTimer>
+#include <QWidget>
 
 MultiSelectFileDialog::MultiSelectFileDialog(QWidget *parent)
     : QDialog(parent)
@@ -41,6 +43,8 @@ MultiSelectFileDialog::MultiSelectFileDialog(QWidget *parent)
 
     m_recentCombo = new QComboBox(this);
     m_recentCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_clearRecentBtn = new QPushButton(tr("Clear"), this);
+    m_clearRecentBtn->setToolTip(tr("Forget the recent-uploads list"));
     populateRecent();
 
     m_upBtn = new QPushButton(tr("Up"), this);
@@ -59,21 +63,23 @@ MultiSelectFileDialog::MultiSelectFileDialog(QWidget *parent)
     connect(m_cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
     connect(m_recentCombo, QOverload<int>::of(&QComboBox::activated),
             this, &MultiSelectFileDialog::onRecentActivated);
+    connect(m_clearRecentBtn, &QPushButton::clicked,
+            this, &MultiSelectFileDialog::onClearRecent);
 }
 
 void MultiSelectFileDialog::setupUi()
 {
     auto *root = new QVBoxLayout(this);
 
-    // Recent-uploads shortcut (hidden when there is no history)
-    auto *recentLayout = new QHBoxLayout;
-    auto *recentLabel = new QLabel(tr("Recent:"), this);
-    recentLayout->addWidget(recentLabel);
+    // Recent-uploads shortcut (whole row hidden when there is no history)
+    m_recentRow = new QWidget(this);
+    auto *recentLayout = new QHBoxLayout(m_recentRow);
+    recentLayout->setContentsMargins(0, 0, 0, 0);
+    recentLayout->addWidget(new QLabel(tr("Recent:"), m_recentRow));
     recentLayout->addWidget(m_recentCombo, 1);
-    root->addLayout(recentLayout);
-    const bool haveRecent = m_recentCombo->count() > 1;  // >1 because of the placeholder
-    recentLabel->setVisible(haveRecent);
-    m_recentCombo->setVisible(haveRecent);
+    recentLayout->addWidget(m_clearRecentBtn);
+    root->addWidget(m_recentRow);
+    updateRecentVisibility();
 
     // Location bar with navigation buttons
     auto *navLayout = new QHBoxLayout;
@@ -172,6 +178,19 @@ void MultiSelectFileDialog::populateRecent()
     }
 }
 
+void MultiSelectFileDialog::updateRecentVisibility()
+{
+    // >1 because index 0 is the "— Recent uploads —" placeholder.
+    m_recentRow->setVisible(m_recentCombo->count() > 1);
+}
+
+void MultiSelectFileDialog::onClearRecent()
+{
+    AppSettings::clearRecentUploadPaths();
+    populateRecent();
+    updateRecentVisibility();
+}
+
 void MultiSelectFileDialog::onRecentActivated(int index)
 {
     if (index <= 0) return;   // the placeholder row
@@ -198,8 +217,15 @@ void MultiSelectFileDialog::selectFileInView(const QString &filePath)
         m_tree->setCurrentIndex(idx);
         m_tree->selectionModel()->select(
             idx, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
-        m_tree->scrollTo(idx);
         onSelectionChanged();
+        m_tree->setFocus();
+        // Scroll after the view has laid out the just-rooted/loaded directory, and
+        // centre the row so the selected file is clearly visible (not off-screen).
+        QTimer::singleShot(0, this, [this, filePath]() {
+            const QModelIndex i = m_model->index(filePath);
+            if (i.isValid())
+                m_tree->scrollTo(i, QAbstractItemView::PositionAtCenter);
+        });
         return true;
     };
 

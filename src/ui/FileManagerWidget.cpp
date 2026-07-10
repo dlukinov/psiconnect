@@ -403,8 +403,55 @@ void FileManagerWidget::launchTransferDialog(RFSV *fs, const QStringList &source
     auto *dlg = new FileTransferDialog(fs, sources, destDir, m_codePage, this);
     dlg->exec();
     delete dlg;
-    // Refresh drives in case files were added
+    // Refresh drives to show the uploaded files, then restore the selection to the
+    // upload destination (a full refresh otherwise clears it).
     refreshDrives();
+    selectRemoteDir(destDir);
+}
+
+void FileManagerWidget::selectRemoteDir(QString destDir)
+{
+    if (destDir.isEmpty()) return;
+    if (!destDir.endsWith(QLatin1Char('\\'))) destDir += QLatin1Char('\\');
+    const QString driveLetter = destDir.left(1).toUpper();
+
+    // Find the drive's top-level item.
+    QTreeWidgetItem *node = nullptr;
+    for (int i = 0; i < m_tree->topLevelItemCount(); ++i) {
+        QTreeWidgetItem *it = m_tree->topLevelItem(i);
+        if (it->data(0, Qt::UserRole).toString().compare(driveLetter, Qt::CaseInsensitive) == 0) {
+            node = it;
+            break;
+        }
+    }
+    if (!node) return;
+    node->setExpanded(true);   // populates lazily (synchronous)
+
+    // Drive root ("X:\") — select the drive item itself.
+    if (destDir.size() <= 3) {
+        m_tree->setCurrentItem(node);
+        m_tree->scrollToItem(node);
+        return;
+    }
+
+    // Walk down, matching each level's stored (byte-exact) path as a prefix.
+    while (true) {
+        QTreeWidgetItem *next = nullptr;
+        for (int i = 0; i < node->childCount(); ++i) {
+            QTreeWidgetItem *c = node->child(i);
+            const QString cp = c->data(0, Qt::UserRole + 1).toString();
+            if (cp.isEmpty() || !cp.endsWith(QLatin1Char('\\'))) continue;   // directories only
+            if (cp.compare(destDir, Qt::CaseInsensitive) == 0) {
+                m_tree->setCurrentItem(c);
+                m_tree->scrollToItem(c, QAbstractItemView::PositionAtCenter);
+                return;
+            }
+            if (destDir.startsWith(cp, Qt::CaseInsensitive)) { next = c; break; }
+        }
+        if (!next) return;
+        next->setExpanded(true);
+        node = next;
+    }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

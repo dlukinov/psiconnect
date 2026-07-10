@@ -9,6 +9,7 @@ class QFileSystemModel;
 class QPushButton;
 class QLineEdit;
 class QComboBox;
+class QWidget;
 QT_END_NAMESPACE
 
 /**
@@ -34,17 +35,21 @@ private slots:
     void onHomeClicked();
     void onOkClicked();
     void onRecentActivated(int index);
+    void onClearRecent();
 
 private:
     void setupUi();
     void updateLocationBar();
     void populateRecent();
+    void updateRecentVisibility();
     void selectFileInView(const QString &filePath);
 
     QFileSystemModel *m_model;
     QTreeView *m_tree;
     QLineEdit *m_locationBar;
     QComboBox *m_recentCombo;
+    QPushButton *m_clearRecentBtn;
+    QWidget *m_recentRow;
     QPushButton *m_upBtn;
     QPushButton *m_homeBtn;
     QPushButton *m_okBtn;

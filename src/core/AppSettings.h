@@ -27,7 +27,9 @@ void    setNcpdExecutable(const QString &exe);
 
 /** Most-recently uploaded local file paths (newest first), for quick re-selection. */
 QStringList recentUploadPaths();
-/** Record a path as most-recent (de-duplicated, capped). */
+/** Record a path as most-recent (de-duplicated, capped at 16). */
 void        addRecentUploadPath(const QString &path);
+/** Forget all recent upload paths. */
+void        clearRecentUploadPaths();
 
 } // namespace AppSettings

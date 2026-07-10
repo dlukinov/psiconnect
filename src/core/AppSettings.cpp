@@ -6,7 +6,7 @@ namespace {
 const QString kKeyPort   = QStringLiteral("ncpd/port");
 const QString kKeyExe    = QStringLiteral("ncpd/executable");
 const QString kKeyRecent = QStringLiteral("upload/recentPaths");
-constexpr int kMaxRecent = 15;
+constexpr int kMaxRecent = 16;
 } // namespace
 
 int AppSettings::ncpdPort()
@@ -57,4 +57,10 @@ void AppSettings::addRecentUploadPath(const QString &path)
 
     QSettings s;
     s.setValue(kKeyRecent, list);
+}
+
+void AppSettings::clearRecentUploadPaths()
+{
+    QSettings s;
+    s.remove(kKeyRecent);
 }
