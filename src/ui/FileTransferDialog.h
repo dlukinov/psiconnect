@@ -37,6 +37,9 @@ private:
     /** Post per-file and overall progress (bars + byte counts) from the worker. */
     void updateProgressUi();
     FileAction checkFileExists(const QString &remotePath, const QString &localPath);
+    /** On an upload failure ask Retry / Skip / Cancel. Returns a QMessageBox
+        StandardButton (Retry, Ignore = skip, or Abort = cancel). */
+    int promptUploadError(const QString &localFile, const QString &errStr);
 
     /** Host Unicode name -> device code-page bytes, held byte-exact as Latin-1. */
     QString encodeDeviceName(const QString &hostName) const;

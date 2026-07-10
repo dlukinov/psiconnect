@@ -43,6 +43,9 @@ private:
     void populateRecent();
     void updateRecentVisibility();
     void selectFileInView(const QString &filePath);
+    /** Retry scrolling the file into view over a few event-loop turns (the view
+        needs time to lay out a freshly-rooted/loaded directory). */
+    void scrollToFileDeferred(const QString &filePath, int attemptsLeft);
 
     QFileSystemModel *m_model;
     QTreeView *m_tree;

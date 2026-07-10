@@ -85,14 +85,15 @@ FileTransferDialog::FileTransferDialog(RFSV *fs, const QStringList &sources, con
 
     root->addWidget(m_statusLabel);
 
+    // Section labels go ABOVE their bars so both progress bars are the same width.
+    root->addWidget(new QLabel(tr("Overall"), this));
     auto *overallRow = new QHBoxLayout;
-    overallRow->addWidget(new QLabel(tr("Overall:"), this));
     overallRow->addWidget(m_overallBar, 1);
     overallRow->addWidget(m_overallBytesLabel);
     root->addLayout(overallRow);
 
+    root->addWidget(new QLabel(tr("File"), this));
     auto *fileRow = new QHBoxLayout;
-    fileRow->addWidget(new QLabel(tr("File:"), this));
     fileRow->addWidget(m_fileBar, 1);
     fileRow->addWidget(m_fileBytesLabel);
     root->addLayout(fileRow);
@@ -158,6 +159,24 @@ void FileTransferDialog::onChunkProgress(qulonglong cumulativeForCurrentFile)
 void FileTransferDialog::showError(const QString &msg)
 {
     QMessageBox::critical(this, tr("Error"), msg);
+}
+
+int FileTransferDialog::promptUploadError(const QString &localFile, const QString &errStr)
+{
+    // Called on the worker thread; block until the user answers on the main thread.
+    int result = QMessageBox::Abort;
+    QMetaObject::invokeMethod(this, [&]() {
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Warning);
+        box.setWindowTitle(tr("Upload Failed"));
+        box.setText(tr("Failed to upload:\n%1\n\n%2").arg(localFile, errStr));
+        box.setStandardButtons(QMessageBox::Retry | QMessageBox::Ignore | QMessageBox::Abort);
+        box.button(QMessageBox::Ignore)->setText(tr("Skip"));
+        box.button(QMessageBox::Abort)->setText(tr("Cancel"));
+        box.setDefaultButton(QMessageBox::Retry);
+        result = box.exec();
+    }, Qt::BlockingQueuedConnection);
+    return result;
 }
 
 void FileTransferDialog::onTransferFinished()
@@ -346,14 +365,37 @@ void FileTransferDialog::transferWorker()
         updateProgressUi();          // reset the file bar / show 0 of size
 
         // Source is a host path; destination is a device path (byte-exact Latin-1).
-        const Enum<RFSV::errs> err = m_fs->copyToPsion(fp.local.toLocal8Bit().constData(),
-                                                      fp.remote.toLatin1().constData(),
-                                                      this, &cpCallbackBridge);
+        // On failure, let the user Retry, Skip, or Cancel the whole transfer.
+        bool skipFile = false;
+        while (true) {
+            const Enum<RFSV::errs> err = m_fs->copyToPsion(fp.local.toLocal8Bit().constData(),
+                                                          fp.remote.toLatin1().constData(),
+                                                          this, &cpCallbackBridge);
+            if (err == RFSV::E_PSI_GEN_NONE) break;
+            if (m_cancelFlag.load()) { skipFile = true; break; }   // cancelled mid-copy
 
-        if (err != RFSV::E_PSI_GEN_NONE) {
-            const QString msg = tr("Failed to upload %1: %2").arg(fp.local, QString::fromStdString(err.toString()));
-            QMetaObject::invokeMethod(this, [this, msg]() { showError(msg); }, Qt::QueuedConnection);
+            const int choice = promptUploadError(fp.local, QString::fromStdString(err.toString()));
+            if (choice == QMessageBox::Retry) {
+                m_currentFileTransferred = 0;
+                updateProgressUi();
+                continue;
+            }
+            skipFile = true;
+            if (choice != QMessageBox::Ignore)   // Cancel/Abort (not Skip)
+                m_cancelFlag.store(true);
             break;
+        }
+
+        if (skipFile) {
+            if (m_cancelFlag.load()) break;   // aborted -> stop the whole transfer
+            // Skipped: still count toward overall progress and move on.
+            m_filesCompleted++;
+            m_transferredBytes += fp.size;
+            m_currentFileTotal = 0;
+            m_currentFileTransferred = 0;
+            updateProgressUi();
+            index++;
+            continue;
         }
 
         // Commit the completed file's bytes (worker-thread accounting only).

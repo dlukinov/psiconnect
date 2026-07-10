@@ -219,17 +219,16 @@ void MultiSelectFileDialog::selectFileInView(const QString &filePath)
             idx, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
         onSelectionChanged();
         m_tree->setFocus();
-        // Scroll after the view has laid out the just-rooted/loaded directory, and
-        // centre the row so the selected file is clearly visible (not off-screen).
-        QTimer::singleShot(0, this, [this, filePath]() {
-            const QModelIndex i = m_model->index(filePath);
-            if (i.isValid())
-                m_tree->scrollTo(i, QAbstractItemView::PositionAtCenter);
-        });
+        // Retry the scroll over the next few event-loop turns: the view has just
+        // been re-rooted and needs time to lay out before scrollTo can find the row.
+        scrollToFileDeferred(filePath, 8);
         return true;
     };
 
-    if (trySelect()) return;
+    // Select now if the index already resolves, but ALSO re-run once the directory
+    // finishes loading (the immediate index may be valid before the view lays out,
+    // or the directory may still be loading for a fresh path).
+    trySelect();
 
     const QString wantDir = QDir::cleanPath(QFileInfo(filePath).absolutePath());
     auto *conn = new QMetaObject::Connection;
@@ -239,6 +238,19 @@ void MultiSelectFileDialog::selectFileInView(const QString &filePath)
         trySelect();
         QObject::disconnect(*conn);
         delete conn;
+    });
+}
+
+void MultiSelectFileDialog::scrollToFileDeferred(const QString &filePath, int attemptsLeft)
+{
+    if (attemptsLeft <= 0) return;
+    QTimer::singleShot(40, this, [this, filePath, attemptsLeft]() {
+        const QModelIndex idx = m_model->index(filePath);
+        if (idx.isValid()) {
+            m_tree->scrollTo(idx, QAbstractItemView::PositionAtCenter);
+            m_tree->setCurrentIndex(idx);
+        }
+        scrollToFileDeferred(filePath, attemptsLeft - 1);
     });
 }
 
