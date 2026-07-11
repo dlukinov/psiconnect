@@ -52,24 +52,20 @@ QString humanSize(qlonglong bytes)
     return QLocale::system().formattedDataSize(bytes);
 }
 
-// Recursively sum the size of every file under dirPath (an EPOC app folder).
-// Depth-bounded so a pathological tree can't loop forever.
-qlonglong folderSize(RFSV *fs, const QString &dirPath, int depth = 0)
+// Sum the size of the files directly in an EPOC app folder — one dir call, so
+// the whole scan stays bounded (≈ one round-trip per installed app). A full
+// recursive walk was accurate but flooded the slow serial link. Most apps keep
+// their bulk in the folder root, so this is a good, cheap size proxy.
+qlonglong folderSize(RFSV *fs, const QString &dirPath)
 {
-    if (depth > 8) return 0;
     PlpDir entries;
     const QString pattern = dirPath + QLatin1String("*");
     if (fs->dir(pattern.toLatin1().constData(), entries) != RFSV::E_PSI_GEN_NONE)
         return 0;
     qlonglong total = 0;
-    for (auto &e : entries) {
-        const QString name = QString::fromLatin1(e.getName());
-        if (name == QLatin1String(".") || name == QLatin1String("..")) continue;
-        if (e.isDirectory())
-            total += folderSize(fs, dirPath + name + QLatin1Char('\\'), depth + 1);
-        else
+    for (auto &e : entries)
+        if (!e.isDirectory())
             total += static_cast<qlonglong>(e.getSize());
-    }
     return total;
 }
 
@@ -137,11 +133,28 @@ void AppManagerWidget::onDeviceConnected()
 {
     m_refreshBtn->setEnabled(true);
     m_installBtn->setEnabled(true);
-    onRefreshInstalled();
+    // Do NOT scan the device here: listing apps (and sizing each one) is slow
+    // serial I/O and would block the connect sequence — the UI froze and the OS
+    // reported the app unresponsive. Load lazily the first time the App Manager
+    // page is shown (see refreshIfNeeded), so connecting stays fast.
+    m_needsRefresh = true;
+    m_appTree->clear();
+    m_statusLabel->setText(tr("Connected — open this page to list installed apps."));
+    // If this page happens to be the visible one at connect, load it just after
+    // the connect handler returns (still off the connect path).
+    if (isVisible())
+        QTimer::singleShot(0, this, &AppManagerWidget::refreshIfNeeded);
+}
+
+void AppManagerWidget::refreshIfNeeded()
+{
+    if (m_needsRefresh && m_connectionManager->isConnected())
+        onRefreshInstalled();
 }
 
 void AppManagerWidget::onDeviceDisconnected()
 {
+    m_needsRefresh = false;
     m_appTree->clear();
     m_refreshBtn->setEnabled(false);
     m_installBtn->setEnabled(false);
@@ -151,13 +164,16 @@ void AppManagerWidget::onDeviceDisconnected()
 
 void AppManagerWidget::onRefreshInstalled()
 {
-    m_appTree->clear();
-    m_removeBtn->setEnabled(false);
+    if (!m_connectionManager->isConnected()) return;
+    if (m_scanning) return;   // ignore re-entrant refreshes while one is running
 
-    // Installed applications are files on the device — NOT running processes (the
-    // old code used RPCS queryPrograms, which lists open programs). On EPOC each
-    // installed app is a folder under <drive>:\System\Apps\; on SIBO the app
-    // files live in \APP\. ROM drives hold built-in apps, so we skip them.
+    // The plptools connection is not reentrant; if a foreground device op (or the
+    // dashboard's info poll) is using it, defer rather than scan concurrently.
+    if (m_connectionManager->isDeviceBusy()) {
+        QTimer::singleShot(600, this, &AppManagerWidget::onRefreshInstalled);
+        return;
+    }
+
     RFSV *fs = m_connectionManager->connection()->rfsvHandle();
     if (!fs) {
         m_statusLabel->setText(tr("No connection"));
@@ -167,6 +183,26 @@ void AppManagerWidget::onRefreshInstalled()
     auto *profile = m_connectionManager->activeProfile();
     const bool isSibo = profile && profile->platform() == PsionPlatform::SIBO;
 
+    // Claim the connection and block re-entry for the whole scan. The scan runs
+    // synchronously (no event-loop pumping) so no other device op can interleave,
+    // and RAII clears the flags on every exit path.
+    m_scanning = true;
+    m_needsRefresh = false;
+    m_connectionManager->setDeviceBusy(true);
+    struct ScanScope {
+        bool *flag; ConnectionManager *cm;
+        ~ScanScope() { *flag = false; cm->setDeviceBusy(false); }
+    } scanScope{&m_scanning, m_connectionManager};
+
+    m_appTree->clear();
+    m_removeBtn->setEnabled(false);
+    m_statusLabel->setText(tr("Scanning installed applications…"));
+    m_statusLabel->repaint();   // show the notice before the (brief) blocking scan
+
+    // Installed applications are files on the device — NOT running processes (the
+    // old code used RPCS queryPrograms, which lists open programs). On EPOC each
+    // installed app is a folder under <drive>:\System\Apps\; on SIBO the app
+    // files live in \APP\. ROM drives hold built-in apps, so we skip them.
     uint32_t driveBits = 0;
     if (fs->devlist(driveBits) != RFSV::E_PSI_GEN_NONE) {
         m_statusLabel->setText(tr("Failed to list drives"));

@@ -415,6 +415,12 @@ void MainWindow::onEditProfile(PdaProfile *profile)
 void MainWindow::onSidebarSelectionChanged(int row)
 {
     m_stack->setCurrentIndex(row);
+    // Load the App Manager's installed-apps list lazily, the first time its page
+    // is opened — the device scan is slow, so keeping it off the connect path
+    // stops connecting from hanging.
+    constexpr int kAppManagerPage = 3;
+    if (row == kAppManagerPage)
+        m_appManagerWidget->refreshIfNeeded();
 }
 
 void MainWindow::onStatusMessage(const QString &msg)

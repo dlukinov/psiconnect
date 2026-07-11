@@ -28,6 +28,10 @@ public:
 
     void onDeviceConnected();
     void onDeviceDisconnected();
+    /** Load the installed-apps list if a fresh connection hasn't been listed yet.
+     *  Called when the App Manager page is shown, so the scan stays off the
+     *  connect path. */
+    void refreshIfNeeded();
 
 private slots:
     void onRefreshInstalled();
@@ -53,4 +57,7 @@ private:
 
     QProcess     *m_installer{nullptr};   // async sisinstall run (nullptr when idle)
     bool          m_installTimedOut{false};
+
+    bool          m_needsRefresh{false};  // fresh connection not yet listed
+    bool          m_scanning{false};      // a device scan is in progress
 };
