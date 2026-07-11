@@ -60,7 +60,10 @@ public:
 
 private:
 
-    RPCS* rpcs_;
-    RFSV* rfsv_;
+    // Null-initialised so ~Psion()'s disconnect() never deletes an
+    // indeterminate pointer when a subclass supplies its own connection and
+    // never calls Psion::connect(). (PsiConnect: safe subclassing.)
+    RPCS* rpcs_ = nullptr;
+    RFSV* rfsv_ = nullptr;
 
 };

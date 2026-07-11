@@ -50,6 +50,15 @@ public:
     void selectDrive();
 
     /**
+     * PsiConnect: pre-select the installation drive so selectDrive() uses it
+     * instead of prompting on stdin (there is no console in the GUI).
+     */
+    void setDrive(char drive)
+        {
+        m_preselectedDrive = drive;
+        }
+
+    /**
      * Set the base pointer to the list of already installed
      * applications, so we don't have to scan it for every sis
      * component.
@@ -67,6 +76,8 @@ public:
 private:
 
     char m_drive;
+
+    char m_preselectedDrive;   // PsiConnect: chosen in the GUI, 0 = ask
 
     int m_fileNo;
 
