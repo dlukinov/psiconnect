@@ -78,11 +78,17 @@ void MainWindow::setupUi()
     m_sidebar = new QListWidget(m_centralWidget);
     m_sidebar->setFixedWidth(160);
     m_sidebar->setFrameShape(QFrame::NoFrame);
+    // Note: list rules are order-sensitive (equal specificity → last wins), and
+    // ":hover:!selected" made hovered rows shift right — so use a plain ":hover"
+    // and let ":selected" (listed after) win when a row is both. ":disabled" greys
+    // the Organizer tab when it's unavailable (EPOC); "border: none" on the base
+    // item keeps the box model identical across states so text never shifts.
     m_sidebar->setStyleSheet(QStringLiteral(
-        "QListWidget { background: #2b2b2b; color: #cccccc; border: none; font-size: 13px; }"
-        "QListWidget::item { padding: 10px 14px; }"
+        "QListWidget { background: #2b2b2b; color: #cccccc; border: none; font-size: 13px; outline: 0; }"
+        "QListWidget::item { padding: 10px 14px; border: none; }"
+        "QListWidget::item:hover { background: #3a3a3a; }"
         "QListWidget::item:selected { background: #3d6faf; color: white; }"
-        "QListWidget::item:hover:!selected { background: #3a3a3a; }"));
+        "QListWidget::item:disabled { color: #666666; }"));
 
     struct SidebarPage { QString label; QString icon; };
     const QList<SidebarPage> pages {
