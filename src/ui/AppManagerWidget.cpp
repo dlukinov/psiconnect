@@ -16,6 +16,7 @@
 #include <QComboBox>
 #include <QFileDialog>
 #include <QFont>
+#include <QHash>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
@@ -23,10 +24,12 @@
 #include <QMessageBox>
 #include <QProcess>
 #include <QProgressBar>
+#include <QProgressDialog>
 #include <QTimer>
 #include <QPushButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+#include <QVector>
 
 namespace {
 
@@ -51,6 +54,15 @@ QString humanSize(qlonglong bytes)
 {
     return QLocale::system().formattedDataSize(bytes);
 }
+
+// One installed app found during enumeration. size < 0 means "not measured yet"
+// (an EPOC app folder, sized in the second pass).
+struct ScannedApp {
+    QString   drive;   // drive letter, e.g. "C"
+    QString   name;
+    QString   path;    // remote path kept for Remove
+    qlonglong size;
+};
 
 // Sum the size of the files directly in an EPOC app folder — one dir call, so
 // the whole scan stays bounded (≈ one round-trip per installed app). A full
@@ -183,9 +195,10 @@ void AppManagerWidget::onRefreshInstalled()
     auto *profile = m_connectionManager->activeProfile();
     const bool isSibo = profile && profile->platform() == PsionPlatform::SIBO;
 
-    // Claim the connection and block re-entry for the whole scan. The scan runs
-    // synchronously (no event-loop pumping) so no other device op can interleave,
-    // and RAII clears the flags on every exit path.
+    // Claim the connection and block re-entry for the whole scan; RAII clears the
+    // flags on every exit path. The sizing pass pumps the event loop through the
+    // progress dialog so Cancel stays live — and the dialog is modal, so the user
+    // can't reach Disconnect and tear the connection down under us mid-scan.
     m_scanning = true;
     m_needsRefresh = false;
     m_connectionManager->setDeviceBusy(true);
@@ -197,7 +210,7 @@ void AppManagerWidget::onRefreshInstalled()
     m_appTree->clear();
     m_removeBtn->setEnabled(false);
     m_statusLabel->setText(tr("Scanning installed applications…"));
-    m_statusLabel->repaint();   // show the notice before the (brief) blocking scan
+    m_statusLabel->repaint();
 
     // Installed applications are files on the device — NOT running processes (the
     // old code used RPCS queryPrograms, which lists open programs). On EPOC each
@@ -214,7 +227,9 @@ void AppManagerWidget::onRefreshInstalled()
         return fs->dir(pattern.toStdString().c_str(), out) == RFSV::E_PSI_GEN_NONE;
     };
 
-    int count = 0;
+    // Pass 1 — enumerate apps (one dir per drive; cheap). SIBO app files already
+    // carry their size; EPOC apps are folders whose size is measured in pass 2.
+    QVector<ScannedApp> apps;
     for (int i = 0; i < 26; ++i) {
         if (!(driveBits & (1u << i))) continue;
         const QString letter = QString(QChar('A' + i));
@@ -223,23 +238,8 @@ void AppManagerWidget::onRefreshInstalled()
         if (fs->devinfo(letter.at(0).toLatin1(), info) != RFSV::E_PSI_GEN_NONE) continue;
         if (info.getMediaType() == MediaType::kROM) continue;   // built-in apps
 
-        // Create the drive group lazily so drives with no apps don't clutter it.
-        QTreeWidgetItem *driveItem = nullptr;
-        auto driveGroup = [&]() -> QTreeWidgetItem * {
-            if (!driveItem) {
-                driveItem = new QTreeWidgetItem(m_appTree);
-                driveItem->setText(0, tr("Drive %1:").arg(letter));
-                driveItem->setFlags(Qt::ItemIsEnabled);   // group header, not selectable
-                QFont f = driveItem->font(0);
-                f.setBold(true);
-                driveItem->setFont(0, f);
-            }
-            return driveItem;
-        };
-
         PlpDir entries;
         if (isSibo) {
-            // SIBO: application files in \APP\ (where this tool installs them too).
             const QString appDir = letter + QStringLiteral(":\\APP\\");
             if (!listDir(appDir, entries)) continue;
             for (auto &e : entries) {
@@ -247,41 +247,85 @@ void AppManagerWidget::onRefreshInstalled()
                 const QString name = QString::fromStdString(e.getName());
                 if (!name.endsWith(QLatin1String(".app"), Qt::CaseInsensitive) &&
                     !name.endsWith(QLatin1String(".opa"), Qt::CaseInsensitive)) continue;
-                const qlonglong sz = static_cast<qlonglong>(e.getSize());
-                auto *item = new AppTreeItem(driveGroup());
-                item->setText(0, name);
-                item->setText(1, humanSize(sz));
-                item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
-                item->setData(1, AppTreeItem::SortKeyRole, sz);
-                item->setData(0, Qt::UserRole, appDir + name);
-                ++count;
+                apps.push_back({ letter, name, appDir + name,
+                                 static_cast<qlonglong>(e.getSize()) });
             }
         } else {
-            // EPOC: one folder per installed app under \System\Apps\.
             const QString appsDir = letter + QStringLiteral(":\\System\\Apps\\");
             if (!listDir(appsDir, entries)) continue;
             for (auto &e : entries) {
                 if (!e.isDirectory()) continue;
                 const QString name = QString::fromStdString(e.getName());
                 if (name == QLatin1String(".") || name == QLatin1String("..")) continue;
-                const QString appPath = appsDir + name + QLatin1Char('\\');
-                const qlonglong sz = folderSize(fs, appPath);
-                auto *item = new AppTreeItem(driveGroup());
-                item->setText(0, name);
-                item->setText(1, humanSize(sz));
-                item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
-                item->setData(1, AppTreeItem::SortKeyRole, sz);
-                item->setData(0, Qt::UserRole, appPath);
-                ++count;
+                apps.push_back({ letter, name, appsDir + name + QLatin1Char('\\'),
+                                 static_cast<qlonglong>(-1) });
             }
         }
     }
 
+    // Pass 2 — size the EPOC app folders (one dir per app; the slow part). A
+    // modal, cancellable progress dialog keeps the UI responsive and lets a big
+    // device be aborted. Bail if the device drops out while we pump events.
+    int toSize = 0;
+    for (const auto &a : apps) if (a.size < 0) ++toSize;
+    bool canceled = false;
+    if (toSize > 0) {
+        QProgressDialog dlg(tr("Scanning installed applications…"),
+                            tr("Cancel"), 0, toSize, this);
+        dlg.setWindowTitle(tr("App Manager"));
+        dlg.setWindowModality(Qt::ApplicationModal);
+        dlg.setMinimumDuration(300);   // don't flash for a quick scan
+        int done = 0;
+        for (auto &a : apps) {
+            if (a.size >= 0) continue;
+            if (dlg.wasCanceled()) { canceled = true; break; }
+            if (!m_connectionManager->isConnected()) break;   // device dropped out
+            a.size = folderSize(fs, a.path);
+            dlg.setValue(++done);   // modal setValue pumps the event loop
+        }
+        dlg.setValue(toSize);
+    }
+
+    if (!m_connectionManager->isConnected()) {
+        m_statusLabel->setText(tr("Disconnected during scan."));
+        return;
+    }
+
+    // Build the tree grouped by drive. Apps left unsized by a cancel show "—".
+    QHash<QString, QTreeWidgetItem *> driveItems;
+    for (const auto &a : apps) {
+        QTreeWidgetItem *drive = driveItems.value(a.drive, nullptr);
+        if (!drive) {
+            drive = new QTreeWidgetItem(m_appTree);
+            drive->setText(0, tr("Drive %1:").arg(a.drive));
+            drive->setFlags(Qt::ItemIsEnabled);   // group header, not selectable
+            QFont f = drive->font(0);
+            f.setBold(true);
+            drive->setFont(0, f);
+            driveItems.insert(a.drive, drive);
+        }
+        auto *item = new AppTreeItem(drive);
+        item->setText(0, a.name);
+        item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
+        if (a.size >= 0) {
+            item->setText(1, humanSize(a.size));
+            item->setData(1, AppTreeItem::SortKeyRole, a.size);
+        } else {
+            item->setText(1, QStringLiteral("—"));
+            item->setData(1, AppTreeItem::SortKeyRole, static_cast<qlonglong>(-1));
+        }
+        item->setData(0, Qt::UserRole, a.path);
+    }
+
     m_appTree->expandAll();
     applyAppSort();
-    m_statusLabel->setText(count == 0
-        ? tr("No installed applications found.")
-        : tr("%1 installed application(s)").arg(count));
+    if (apps.isEmpty())
+        m_statusLabel->setText(tr("No installed applications found."));
+    else if (canceled)
+        m_statusLabel->setText(tr("%1 installed application(s) — sizing canceled.")
+                               .arg(apps.size()));
+    else
+        m_statusLabel->setText(tr("%1 installed application(s)").arg(apps.size()));
 }
 
 void AppManagerWidget::applyAppSort()
