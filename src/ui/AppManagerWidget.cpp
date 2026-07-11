@@ -156,28 +156,6 @@ private:
 
 AppInstallPsion *AppInstallPsion::s_active = nullptr;
 
-// The residual name a package leaves in \System\Install\ is its component name
-// up to the first space (matches SISInstaller::run()).
-QString sisResidualName(const QString &appName)
-{
-    return appName.section(QLatin1Char(' '), 0, 0) + QLatin1String(".sis");
-}
-
-// True if a package with this component name is already installed — detected by
-// its residual .sis in C:\System\Install\ (every installed SIS leaves one).
-bool sisAlreadyInstalled(RFSV *fs, const QString &appName)
-{
-    const QString residual = sisResidualName(appName);
-    if (residual.length() <= 4) return false;   // no usable name
-    PlpDir entries;
-    if (fs->dir("C:\\System\\Install\\", entries) != RFSV::E_PSI_GEN_NONE)
-        return false;
-    for (auto &e : entries)
-        if (QString::fromLatin1(e.getName()).compare(residual, Qt::CaseInsensitive) == 0)
-            return true;
-    return false;
-}
-
 // Ask which writable drive to install to (ROM excluded). Returns the chosen
 // drive letter, or 0 if the user cancels.
 char chooseInstallDrive(QWidget *parent, RFSV *fs, char suggested)
@@ -596,22 +574,13 @@ void AppManagerWidget::installEpocSis(const QString &filePath)
     const QString appName =
         QString::fromLatin1(reinterpret_cast<const char *>(sisFile.getName()));
 
-    // Refuse a repeat install unless the user confirms (the installer would
-    // otherwise silently uninstall the old copy and reinstall).
-    if (sisAlreadyInstalled(fs, appName)) {
-        const auto btn = QMessageBox::question(this, tr("Already Installed"),
-            tr("%1 appears to be already installed on the device.\n\n"
-               "Install it again anyway?").arg(appName),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-        if (btn != QMessageBox::Yes) return;
-    }
-
     // Choose the target drive (ROM excluded); default to the package's suggestion.
     const char drive = chooseInstallDrive(this, fs,
                           static_cast<char>(sisFile.m_header.m_installationDrive));
     if (drive == 0) return;   // user canceled
 
     bool canceled = false;
+    bool declined = false;
     SisRC rc = SIS_OK;
     {
         // Claim the connection for the install; the modal dialog also blocks the
@@ -625,7 +594,7 @@ void AppManagerWidget::installEpocSis(const QString &filePath)
             ~Scope() { *flag = false; cm->setDeviceBusy(false); }
         } scope{&m_scanning, m_connectionManager};
 
-        QProgressDialog dlg(tr("Installing %1…").arg(appName), tr("Cancel"), 0, 0, this);
+        QProgressDialog dlg(tr("Checking existing installation…"), tr("Cancel"), 0, 0, this);
         dlg.setWindowTitle(tr("App Manager"));
         dlg.setWindowModality(Qt::ApplicationModal);
         dlg.setMinimumDuration(0);
@@ -634,14 +603,14 @@ void AppManagerWidget::installEpocSis(const QString &filePath)
         // Route the installer's copy progress/abort through the dialog so the UI
         // stays responsive during large copies and the user can cancel.
         AppInstallPsion psion(fs);
+        QString phase = tr("Checking existing installation…");
         psion.onProgress = [&](quint64 bytes) -> bool {
             // Show the file (basename of the device path) currently being copied,
             // so the byte counter resetting per file isn't confusing.
             const QString file = psion.currentTarget().section(QLatin1Char('\\'), -1);
-            dlg.setLabelText(tr("Installing %1…\n\nCopying %2  (%3)")
-                             .arg(appName,
-                                  file.isEmpty() ? tr("files") : file,
-                                  humanSize(static_cast<qlonglong>(bytes))));
+            dlg.setLabelText(file.isEmpty() ? phase
+                : tr("%1\n\nCopying %2  (%3)")
+                    .arg(phase, file, humanSize(static_cast<qlonglong>(bytes))));
             QCoreApplication::processEvents();
             if (dlg.wasCanceled()) { canceled = true; return false; }
             return true;
@@ -650,11 +619,32 @@ void AppManagerWidget::installEpocSis(const QString &filePath)
         SISInstaller installer;
         installer.setPsion(&psion);
         installer.setDrive(drive);
-        rc = installer.run(&sisFile, buf, data.size());
+
+        // Already-installed check by application UID (the identity EPOC uses),
+        // not by name — same-UID packages conflict regardless of their names.
+        SISFile *existing = installer.findInstalled(&sisFile);
+        if (!canceled && existing) {
+            const auto btn = QMessageBox::question(&dlg, tr("Already Installed"),
+                tr("An application with the same ID is already installed "
+                   "(installed version %1.%2; this package is version %3.%4).\n\n"
+                   "Install anyway? The installed version will be replaced.")
+                    .arg(existing->m_header.m_major).arg(existing->m_header.m_minor)
+                    .arg(sisFile.m_header.m_major).arg(sisFile.m_header.m_minor),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (btn != QMessageBox::Yes) declined = true;
+        }
+
+        if (!canceled && !declined) {
+            phase = tr("Installing %1…").arg(appName);
+            dlg.setLabelText(phase);
+            rc = installer.run(&sisFile, buf, data.size());
+        }
         dlg.close();
     }   // busy flags released here
 
-    if (canceled) {
+    if (declined) {
+        m_statusLabel->setText(tr("Installation of %1 canceled.").arg(appName));
+    } else if (canceled) {
         m_statusLabel->setText(tr("Installation of %1 canceled — it may be partially "
                                   "installed; remove it and try again if needed.").arg(appName));
     } else if (rc == SIS_OK) {

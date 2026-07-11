@@ -607,6 +607,18 @@ SISInstaller::setPsion(Psion* psion)
         m_psion = psion;
 }
 
+SISFile*
+SISInstaller::findInstalled(SISFile* file)
+{
+        // PsiConnect: match by application UID (uid1) — the identity EPOC uses.
+        if (m_installed == 0)
+                loadInstalled();
+        for (SISFileLink* curr = m_installed; curr != 0; curr = curr->m_next)
+                if (curr->m_file->m_header.m_uid1 == file->m_header.m_uid1)
+                        return curr->m_file;
+        return 0;
+}
+
 void
 SISInstaller::uninstall(SISFile* file)
 {

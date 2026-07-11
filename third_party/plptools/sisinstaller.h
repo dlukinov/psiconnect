@@ -59,6 +59,14 @@ public:
         }
 
     /**
+     * PsiConnect: return the already-installed component that shares this
+     * package's application UID (uid1), or nullptr if none. EPOC identifies
+     * applications by UID, so this is the authoritative "already installed"
+     * test. Loads the installed list on first use; run() reuses it afterwards.
+     */
+    SISFile* findInstalled(SISFile* file);
+
+    /**
      * Set the base pointer to the list of already installed
      * applications, so we don't have to scan it for every sis
      * component.
