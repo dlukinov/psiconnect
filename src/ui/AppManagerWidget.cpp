@@ -20,6 +20,7 @@
 #include <QMessageBox>
 #include <QProcess>
 #include <QProgressBar>
+#include <QTimer>
 #include <QPushButton>
 #include <QVBoxLayout>
 
@@ -156,6 +157,8 @@ void AppManagerWidget::onRefreshInstalled()
 
 void AppManagerWidget::onInstallFromFile()
 {
+    if (m_installer) return;   // an install is already running
+
     const QString filePath = QFileDialog::getOpenFileName(
         this, tr("Select Application Package"),
         {},
@@ -165,19 +168,10 @@ void AppManagerWidget::onInstallFromFile()
     auto *profile = m_connectionManager->activeProfile();
     const bool isEpoc = !profile || (profile->platform() == PsionPlatform::EPOC);
 
-    m_progress->setVisible(true);
-    m_progress->setValue(10);
-    m_statusLabel->setText(tr("Installing %1…").arg(QFileInfo(filePath).fileName()));
-
     if (isEpoc) {
-        // sisinstall takes just the .sis file — it opens its own connection to
-        // ncpd on the default plptools port. (The previous code passed
-        // "127.0.0.1 <port> <file>", so sisinstall treated the host as the SIS
-        // filename and reported "no such file".) Since it can't be told a port,
-        // it only works when our ncpd is on the default port.
+        // sisinstall connects to ncpd on the default plptools port and can't be
+        // told another, so it only works when our ncpd is on the default port.
         if (AppSettings::ncpdPort() != PlpConnection::DEFAULT_PORT) {
-            m_progress->setVisible(false);
-            m_statusLabel->clear();
             QMessageBox::warning(this, tr("Installation"),
                 tr("Installing .sis packages uses the external <b>sisinstall</b> tool, "
                    "which only connects to the default ncpd port %1. Your ncpd port is "
@@ -187,58 +181,65 @@ void AppManagerWidget::onInstallFromFile()
             return;
         }
 
-        // Use plptools sisinstall for EPOC .sis packages.
-        QProcess installer;
-        installer.start(QStringLiteral("sisinstall"), { filePath });
+        // Run sisinstall ASYNCHRONOUSLY. A synchronous waitForFinished() blocked
+        // the event loop for up to 2 minutes — freezing the whole app and leaving
+        // the file dialog hanging — and a crash in sisinstall was indistinguishable
+        // from a hang. Drive it via signals instead so the UI stays responsive.
+        m_installTimedOut = false;
+        m_installer = new QProcess(this);
+        m_installer->setProcessChannelMode(QProcess::MergedChannels);   // errors go to stdout
 
-        if (!installer.waitForStarted(5000)) {
-            m_progress->setVisible(false);
-            m_statusLabel->clear();
-            QMessageBox::warning(this, tr("Installation Failed"),
-                tr("Could not launch 'sisinstall' — is plptools installed and on PATH?"));
-            return;
-        }
-        if (!installer.waitForFinished(120000)) {
-            installer.kill();
-            m_progress->setVisible(false);
-            m_statusLabel->clear();
-            QMessageBox::warning(this, tr("Installation Failed"),
-                tr("sisinstall did not finish in time and was terminated."));
-            return;
-        }
+        connect(m_installer, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                this, [this](int exitCode, QProcess::ExitStatus status) {
+            const QString output = QString::fromLocal8Bit(m_installer->readAll()).trimmed();
+            if (m_installTimedOut) {
+                finishInstall(false, tr("sisinstall did not finish in time and was terminated."));
+            } else if (status == QProcess::CrashExit) {
+                finishInstall(false, tr("sisinstall crashed while processing this package — the "
+                    "file may be incompatible or trigger a bug in the installer. PsiConnect is "
+                    "unaffected.%1").arg(output.isEmpty() ? QString()
+                                                          : QStringLiteral("\n\n") + output));
+            } else {
+                // sisinstall returns 0 even on failure and prints errors to stdout,
+                // so also treat known failure phrases as failures.
+                static const QStringList kFail = {
+                    QStringLiteral("Could not"), QStringLiteral("Couldn't"),
+                    QStringLiteral("No such file"), QStringLiteral("bad uid"),
+                    QStringLiteral("Error ") };
+                bool failed = exitCode != 0;
+                for (const QString &m : kFail)
+                    if (output.contains(m, Qt::CaseInsensitive)) { failed = true; break; }
+                if (!failed)
+                    finishInstall(true, tr("Installation successful."));
+                else
+                    finishInstall(false, tr("sisinstall could not install the package.\n\n%1")
+                                         .arg(output.isEmpty() ? tr("(no output)") : output));
+            }
+        });
+        connect(m_installer, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
+            if (e == QProcess::FailedToStart)   // finished() does not fire in this case
+                finishInstall(false, tr("Could not launch 'sisinstall' — is plptools installed and on PATH?"));
+        });
 
-        m_progress->setVisible(false);
+        // Watchdog: kill a hung install after 2 minutes (without blocking the UI).
+        QProcess *proc = m_installer;
+        QTimer::singleShot(120000, this, [this, proc]() {
+            if (m_installer == proc && proc->state() == QProcess::Running) {
+                m_installTimedOut = true;
+                proc->kill();
+            }
+        });
 
-        // sisinstall (v0.1) writes everything — including errors — to stdout, and
-        // returns 0 even when it fails to connect or parse. So combine the streams
-        // and treat known failure phrases as failures regardless of the exit code.
-        const QString errOut = QString::fromLocal8Bit(installer.readAllStandardError()).trimmed();
-        const QString outOut = QString::fromLocal8Bit(installer.readAllStandardOutput()).trimmed();
-        const QString output = (errOut + QLatin1Char('\n') + outOut).trimmed();
-
-        static const QStringList kFailureMarkers = {
-            QStringLiteral("Could not"), QStringLiteral("Couldn't"),
-            QStringLiteral("No such file"), QStringLiteral("bad uid"),
-            QStringLiteral("Error "),
-        };
-        bool looksFailed = false;
-        for (const QString &m : kFailureMarkers) {
-            if (output.contains(m, Qt::CaseInsensitive)) { looksFailed = true; break; }
-        }
-        const bool ok = (installer.exitStatus() == QProcess::NormalExit
-                         && installer.exitCode() == 0 && !looksFailed);
-
-        if (ok) {
-            m_statusLabel->setText(tr("Installation successful."));
-            onRefreshInstalled();
-        } else {
-            QMessageBox::warning(this, tr("Installation Failed"),
-                tr("sisinstall could not install the package.\n\n%1")
-                .arg(output.isEmpty() ? tr("(no output)") : output));
-            m_statusLabel->clear();
-        }
+        m_progress->setRange(0, 0);   // indeterminate (busy) while it runs
+        m_progress->setVisible(true);
+        m_installBtn->setEnabled(false);
+        m_statusLabel->setText(tr("Installing %1…").arg(QFileInfo(filePath).fileName()));
+        m_installer->start(QStringLiteral("sisinstall"), { filePath });
     } else {
-        // SIBO: copy the .app file to the device via RFSV
+        // SIBO: copy the .app file to the device via RFSV (small; runs inline).
+        m_progress->setVisible(true);
+        m_progress->setValue(10);
+        m_statusLabel->setText(tr("Installing %1…").arg(QFileInfo(filePath).fileName()));
         RFSV *fs = m_connectionManager->connection()->rfsvHandle();
         if (!fs) { m_progress->setVisible(false); return; }
         const QFileInfo fi(filePath);
@@ -256,6 +257,26 @@ void AppManagerWidget::onInstallFromFile()
                     QString::fromStdString(err.toString())));
             m_statusLabel->clear();
         }
+    }
+}
+
+void AppManagerWidget::finishInstall(bool ok, const QString &message)
+{
+    m_progress->setVisible(false);
+    m_progress->setRange(0, 100);   // restore determinate range
+    m_installBtn->setEnabled(true);
+    if (m_installer) {
+        m_installer->deleteLater();
+        m_installer = nullptr;
+    }
+    m_installTimedOut = false;
+
+    if (ok) {
+        m_statusLabel->setText(message);
+        onRefreshInstalled();
+    } else {
+        m_statusLabel->clear();
+        QMessageBox::warning(this, tr("Installation Failed"), message);
     }
 }
 

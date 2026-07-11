@@ -10,6 +10,7 @@ class QListWidgetItem;
 class QPushButton;
 class QLabel;
 class QProgressBar;
+class QProcess;
 QT_END_NAMESPACE
 
 /**
@@ -34,6 +35,8 @@ private slots:
 
 private:
     void setupUi();
+    /** Finish an async install: reset the UI, report the result, refresh on success. */
+    void finishInstall(bool ok, const QString &message);
 
     ConnectionManager *m_connectionManager;
 
@@ -43,4 +46,7 @@ private:
     QPushButton  *m_removeBtn;
     QLabel       *m_statusLabel;
     QProgressBar *m_progress;
+
+    QProcess     *m_installer{nullptr};   // async sisinstall run (nullptr when idle)
+    bool          m_installTimedOut{false};
 };
