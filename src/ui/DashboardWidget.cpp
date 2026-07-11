@@ -494,10 +494,19 @@ static QString battStateStr(int s)
     }
 }
 
-static int battPercent(unsigned long voltage, unsigned long maxVoltage)
+// The bar level to display, derived from the device's own battery status.
+// voltage/maxVoltage is NOT a charge percentage — a 2xAA pack is "dead" well
+// above 0V (so 2.6V of ~3.0V read as a bogus 87%). The device's Good/Low/Very
+// Low/Dead assessment is the reliable signal; the real voltage is shown too.
+static int battLevelFromStatus(int status)
 {
-    if (maxVoltage == 0) return -1;
-    return qBound(0, static_cast<int>(voltage * 100 / maxVoltage), 100);
+    switch (status) {
+    case RPCS::PSI_BATT_GOOD:    return 100;
+    case RPCS::PSI_BATT_LOW:     return 33;
+    case RPCS::PSI_BATT_VERYLOW: return 12;
+    case RPCS::PSI_BATT_DEAD:    return 0;
+    default:                     return -1;   // unknown / not reported
+    }
 }
 
 static bool isRealBatteryState(int s)
@@ -571,14 +580,13 @@ void DashboardWidget::fetchDeviceInfo()
             d.ramDisk     = mi.ramDiskSize;
 
             d.mainBattery.statusText    = battStateStr(mi.mainBatteryStatus);
-            d.mainBattery.percent       = battPercent(mi.mainBatteryVoltage,
-                                                      mi.mainBatteryMaxVoltage);
+            d.mainBattery.percent       = battLevelFromStatus(mi.mainBatteryStatus);
             d.mainBattery.voltage       = mi.mainBatteryVoltage;
             d.mainBattery.externalPower = mi.externalPower;
 
             d.backupBattery.statusText  = battStateStr(mi.backupBatteryStatus);
-            d.backupBattery.percent     = battPercent(mi.backupBatteryVoltage,
-                                                      mi.backupBatteryMaxVoltage);
+            d.backupBattery.percent     = battLevelFromStatus(mi.backupBatteryStatus);
+            d.backupBattery.voltage     = mi.backupBatteryVoltage;
         } else {
             // SIBO/Series 3 and unknown targets.
             d.machineType = d.isSibo ? QObject::tr("SIBO device") : QObject::tr("Unknown device");

@@ -99,11 +99,12 @@ void DeviceInfoWidget::addRow(QGridLayout *grid, int row,
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-static QString batteryStateText(int percent, const QString &status)
+static QString batteryStateText(const QString &status, double voltageMv)
 {
-    if (percent >= 0)
-        return QStringLiteral("%1% — %2").arg(percent).arg(status);
-    return status;
+    QString s = status.isEmpty() ? QObject::tr("Unknown") : status;
+    if (voltageMv > 0)
+        s += QStringLiteral(" — %1 V").arg(QLocale().toString(voltageMv / 1000.0, 'f', 2));
+    return s;
 }
 
 static QString fmtBytes(quint64 bytes)
@@ -150,9 +151,12 @@ void DeviceInfoWidget::populate(const DeviceData &d)
 
     // Main battery
     const QString mainStatus = d.mainBattery.statusText.isEmpty() ? tr("Unknown") : d.mainBattery.statusText;
-    m_mainBattLabel->setText(batteryStateText(d.mainBattery.percent, mainStatus));
+    m_mainBattLabel->setText(batteryStateText(mainStatus, d.mainBattery.voltage));
     if (d.mainBattery.percent >= 0) {
         m_mainBattBar->setValue(d.mainBattery.percent);
+        // The level is a coarse status indicator, not a measured %, so don't show
+        // a misleading number on the bar — it's a colour gauge.
+        m_mainBattBar->setTextVisible(false);
         const QString chunk = d.mainBattery.percent < 20
             ? QStringLiteral("#c0392b")
             : d.mainBattery.percent < 40
@@ -171,7 +175,7 @@ void DeviceInfoWidget::populate(const DeviceData &d)
         m_backupBattLabel->setText(tr("Not available on SIBO"));
         m_powerLabel->setText(tr("Not reported"));
     } else {
-        m_backupBattLabel->setText(d.backupBattery.statusText.isEmpty() ? tr("Unknown") : d.backupBattery.statusText);
+        m_backupBattLabel->setText(batteryStateText(d.backupBattery.statusText, d.backupBattery.voltage));
         m_powerLabel->setText(d.mainBattery.externalPower ? tr("Yes") : tr("No"));
     }
 
