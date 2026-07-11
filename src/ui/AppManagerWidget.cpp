@@ -13,9 +13,12 @@
 
 #include <QFileInfo>
 
+#include <QBrush>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QFileDialog>
 #include <QFont>
+#include <QPalette>
 #include <QHash>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -54,15 +57,6 @@ QString humanSize(qlonglong bytes)
 {
     return QLocale::system().formattedDataSize(bytes);
 }
-
-// One installed app found during enumeration. size < 0 means "not measured yet"
-// (an EPOC app folder, sized in the second pass).
-struct ScannedApp {
-    QString   drive;   // drive letter, e.g. "C"
-    QString   name;
-    QString   path;    // remote path kept for Remove
-    qlonglong size;
-};
 
 // Sum the size of the files directly in an EPOC app folder — one dir call, so
 // the whole scan stays bounded (≈ one round-trip per installed app). A full
@@ -109,6 +103,10 @@ void AppManagerWidget::setupUi()
     m_sortCombo->addItem(tr("Name"));
     m_sortCombo->addItem(tr("Size"));
     toolbar->addWidget(m_sortCombo);
+    m_showRomCheck = new QCheckBox(tr("Show ROM apps"), this);
+    m_showRomCheck->setToolTip(tr("Also list built-in (read-only) applications in ROM, "
+                                  "which cannot be removed."));
+    toolbar->addWidget(m_showRomCheck);
 
     // Installed apps as a tree grouped by the drive they live on, like the File
     // Manager's per-drive listing.
@@ -134,10 +132,14 @@ void AppManagerWidget::setupUi()
     connect(m_removeBtn,  &QPushButton::clicked, this, &AppManagerWidget::onRemoveApp);
     connect(m_sortCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, [this](int) { applyAppSort(); });
+    connect(m_showRomCheck, &QCheckBox::toggled, this, [this](bool) { rebuildAppTree(); });
     connect(m_appTree, &QTreeWidget::currentItemChanged, this,
             [this](QTreeWidgetItem *item) {
-        // Only leaf app rows carry a path in UserRole; drive group rows don't.
-        m_removeBtn->setEnabled(item && !item->data(0, Qt::UserRole).toString().isEmpty());
+        // Enable Remove only for a leaf app row (carries a path in UserRole) that
+        // is not a read-only ROM app (flagged in UserRole+1).
+        const bool isApp = item && !item->data(0, Qt::UserRole).toString().isEmpty();
+        const bool isRom = item && item->data(0, Qt::UserRole + 1).toBool();
+        m_removeBtn->setEnabled(isApp && !isRom);
     });
 }
 
@@ -150,6 +152,7 @@ void AppManagerWidget::onDeviceConnected()
     // reported the app unresponsive. Load lazily the first time the App Manager
     // page is shown (see refreshIfNeeded), so connecting stays fast.
     m_needsRefresh = true;
+    m_apps.clear();
     m_appTree->clear();
     m_statusLabel->setText(tr("Connected — open this page to list installed apps."));
     // If this page happens to be the visible one at connect, load it just after
@@ -167,6 +170,7 @@ void AppManagerWidget::refreshIfNeeded()
 void AppManagerWidget::onDeviceDisconnected()
 {
     m_needsRefresh = false;
+    m_apps.clear();
     m_appTree->clear();
     m_refreshBtn->setEnabled(false);
     m_installBtn->setEnabled(false);
@@ -215,7 +219,7 @@ void AppManagerWidget::onRefreshInstalled()
     // Installed applications are files on the device — NOT running processes (the
     // old code used RPCS queryPrograms, which lists open programs). On EPOC each
     // installed app is a folder under <drive>:\System\Apps\; on SIBO the app
-    // files live in \APP\. ROM drives hold built-in apps, so we skip them.
+    // files live in \APP\. Apps on a ROM drive are built-in and read-only.
     uint32_t driveBits = 0;
     if (fs->devlist(driveBits) != RFSV::E_PSI_GEN_NONE) {
         m_statusLabel->setText(tr("Failed to list drives"));
@@ -229,14 +233,17 @@ void AppManagerWidget::onRefreshInstalled()
 
     // Pass 1 — enumerate apps (one dir per drive; cheap). SIBO app files already
     // carry their size; EPOC apps are folders whose size is measured in pass 2.
-    QVector<ScannedApp> apps;
+    // ROM drives hold built-in read-only apps: list them (flagged isRom) so they
+    // can optionally be shown, but they are never sized (their space isn't
+    // reclaimable) and never removable.
+    m_apps.clear();
     for (int i = 0; i < 26; ++i) {
         if (!(driveBits & (1u << i))) continue;
         const QString letter = QString(QChar('A' + i));
 
         Drive info;
         if (fs->devinfo(letter.at(0).toLatin1(), info) != RFSV::E_PSI_GEN_NONE) continue;
-        if (info.getMediaType() == MediaType::kROM) continue;   // built-in apps
+        const bool isRom = (info.getMediaType() == MediaType::kROM);
 
         PlpDir entries;
         if (isSibo) {
@@ -247,8 +254,8 @@ void AppManagerWidget::onRefreshInstalled()
                 const QString name = QString::fromStdString(e.getName());
                 if (!name.endsWith(QLatin1String(".app"), Qt::CaseInsensitive) &&
                     !name.endsWith(QLatin1String(".opa"), Qt::CaseInsensitive)) continue;
-                apps.push_back({ letter, name, appDir + name,
-                                 static_cast<qlonglong>(e.getSize()) });
+                m_apps.push_back({ letter, name, appDir + name,
+                                   static_cast<qlonglong>(e.getSize()), isRom });
             }
         } else {
             const QString appsDir = letter + QStringLiteral(":\\System\\Apps\\");
@@ -257,17 +264,18 @@ void AppManagerWidget::onRefreshInstalled()
                 if (!e.isDirectory()) continue;
                 const QString name = QString::fromStdString(e.getName());
                 if (name == QLatin1String(".") || name == QLatin1String("..")) continue;
-                apps.push_back({ letter, name, appsDir + name + QLatin1Char('\\'),
-                                 static_cast<qlonglong>(-1) });
+                m_apps.push_back({ letter, name, appsDir + name + QLatin1Char('\\'),
+                                   static_cast<qlonglong>(-1), isRom });
             }
         }
     }
 
-    // Pass 2 — size the EPOC app folders (one dir per app; the slow part). A
-    // modal, cancellable progress dialog keeps the UI responsive and lets a big
-    // device be aborted. Bail if the device drops out while we pump events.
+    // Pass 2 — size the removable EPOC app folders (one dir per app; the slow
+    // part). A modal, cancellable progress dialog keeps the UI responsive and
+    // lets a big device be aborted; bail if the device drops out while we pump
+    // events. ROM apps are skipped here.
     int toSize = 0;
-    for (const auto &a : apps) if (a.size < 0) ++toSize;
+    for (const auto &a : m_apps) if (a.size < 0 && !a.isRom) ++toSize;
     bool canceled = false;
     if (toSize > 0) {
         QProgressDialog dlg(tr("Scanning installed applications…"),
@@ -276,8 +284,8 @@ void AppManagerWidget::onRefreshInstalled()
         dlg.setWindowModality(Qt::ApplicationModal);
         dlg.setMinimumDuration(300);   // don't flash for a quick scan
         int done = 0;
-        for (auto &a : apps) {
-            if (a.size >= 0) continue;
+        for (auto &a : m_apps) {
+            if (a.size >= 0 || a.isRom) continue;
             if (dlg.wasCanceled()) { canceled = true; break; }
             if (!m_connectionManager->isConnected()) break;   // device dropped out
             a.size = folderSize(fs, a.path);
@@ -287,13 +295,33 @@ void AppManagerWidget::onRefreshInstalled()
     }
 
     if (!m_connectionManager->isConnected()) {
+        m_apps.clear();
+        m_appTree->clear();
         m_statusLabel->setText(tr("Disconnected during scan."));
         return;
     }
 
-    // Build the tree grouped by drive. Apps left unsized by a cancel show "—".
+    rebuildAppTree();
+    if (canceled)
+        m_statusLabel->setText(m_statusLabel->text()
+            + tr("  (sizing canceled — some sizes unknown)"));
+}
+
+void AppManagerWidget::rebuildAppTree()
+{
+    // Rebuild the tree from the cached scan (no device I/O), honouring the
+    // "Show ROM apps" filter. Grouped by drive, like the File Manager.
+    const bool showRom = m_showRomCheck->isChecked();
+    const QBrush muted  = m_appTree->palette().brush(QPalette::Disabled, QPalette::Text);
+
+    m_appTree->clear();
+    m_removeBtn->setEnabled(false);   // clearing drops the selection
+
     QHash<QString, QTreeWidgetItem *> driveItems;
-    for (const auto &a : apps) {
+    int shown = 0, romHidden = 0;
+    for (const auto &a : m_apps) {
+        if (a.isRom && !showRom) { ++romHidden; continue; }
+
         QTreeWidgetItem *drive = driveItems.value(a.drive, nullptr);
         if (!drive) {
             drive = new QTreeWidgetItem(m_appTree);
@@ -304,6 +332,7 @@ void AppManagerWidget::onRefreshInstalled()
             drive->setFont(0, f);
             driveItems.insert(a.drive, drive);
         }
+
         auto *item = new AppTreeItem(drive);
         item->setText(0, a.name);
         item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
@@ -311,21 +340,29 @@ void AppManagerWidget::onRefreshInstalled()
             item->setText(1, humanSize(a.size));
             item->setData(1, AppTreeItem::SortKeyRole, a.size);
         } else {
-            item->setText(1, QStringLiteral("—"));
+            item->setText(1, a.isRom ? tr("ROM") : QStringLiteral("—"));
             item->setData(1, AppTreeItem::SortKeyRole, static_cast<qlonglong>(-1));
         }
         item->setData(0, Qt::UserRole, a.path);
+        item->setData(0, Qt::UserRole + 1, a.isRom);   // Remove-enable checks this
+        if (a.isRom) {
+            item->setForeground(0, muted);
+            item->setForeground(1, muted);
+            item->setToolTip(0, tr("Built-in ROM application — cannot be removed."));
+        }
+        ++shown;
     }
 
     m_appTree->expandAll();
     applyAppSort();
-    if (apps.isEmpty())
+
+    if (m_apps.isEmpty())
         m_statusLabel->setText(tr("No installed applications found."));
-    else if (canceled)
-        m_statusLabel->setText(tr("%1 installed application(s) — sizing canceled.")
-                               .arg(apps.size()));
+    else if (romHidden > 0)
+        m_statusLabel->setText(tr("%1 application(s) — %2 ROM app(s) hidden")
+                               .arg(shown).arg(romHidden));
     else
-        m_statusLabel->setText(tr("%1 installed application(s)").arg(apps.size()));
+        m_statusLabel->setText(tr("%1 application(s)").arg(shown));
 }
 
 void AppManagerWidget::applyAppSort()
@@ -466,6 +503,7 @@ void AppManagerWidget::onRemoveApp()
 {
     auto *item = m_appTree->currentItem();
     if (!item || item->data(0, Qt::UserRole).toString().isEmpty()) return;   // drive group
+    if (item->data(0, Qt::UserRole + 1).toBool()) return;   // ROM app — not removable
     QMessageBox::information(this, tr("Remove Application"),
         tr("Removing '%1' requires manually deleting the application files "
            "from the Psion using the File Manager.\n\n"
