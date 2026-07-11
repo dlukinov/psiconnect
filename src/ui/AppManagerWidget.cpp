@@ -13,16 +13,67 @@
 
 #include <QFileInfo>
 
+#include <QComboBox>
 #include <QFileDialog>
+#include <QFont>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QLabel>
-#include <QListWidget>
+#include <QLocale>
 #include <QMessageBox>
 #include <QProcess>
 #include <QProgressBar>
 #include <QTimer>
 #include <QPushButton>
+#include <QTreeWidget>
 #include <QVBoxLayout>
+
+namespace {
+
+// Tree item whose Size column sorts by real byte count, not display text.
+class AppTreeItem : public QTreeWidgetItem
+{
+public:
+    using QTreeWidgetItem::QTreeWidgetItem;
+    enum { SortKeyRole = Qt::UserRole + 10 };
+
+    bool operator<(const QTreeWidgetItem &other) const override
+    {
+        const QTreeWidget *tw = treeWidget();
+        const int col = tw ? tw->sortColumn() : 0;
+        if (col == 1)
+            return data(1, SortKeyRole).toLongLong() < other.data(1, SortKeyRole).toLongLong();
+        return text(col).compare(other.text(col), Qt::CaseInsensitive) < 0;
+    }
+};
+
+QString humanSize(qlonglong bytes)
+{
+    return QLocale::system().formattedDataSize(bytes);
+}
+
+// Recursively sum the size of every file under dirPath (an EPOC app folder).
+// Depth-bounded so a pathological tree can't loop forever.
+qlonglong folderSize(RFSV *fs, const QString &dirPath, int depth = 0)
+{
+    if (depth > 8) return 0;
+    PlpDir entries;
+    const QString pattern = dirPath + QLatin1String("*");
+    if (fs->dir(pattern.toLatin1().constData(), entries) != RFSV::E_PSI_GEN_NONE)
+        return 0;
+    qlonglong total = 0;
+    for (auto &e : entries) {
+        const QString name = QString::fromLatin1(e.getName());
+        if (name == QLatin1String(".") || name == QLatin1String("..")) continue;
+        if (e.isDirectory())
+            total += folderSize(fs, dirPath + name + QLatin1Char('\\'), depth + 1);
+        else
+            total += static_cast<qlonglong>(e.getSize());
+    }
+    return total;
+}
+
+}  // namespace
 
 AppManagerWidget::AppManagerWidget(ConnectionManager *cm, QWidget *parent)
     : QWidget(parent)
@@ -45,8 +96,19 @@ void AppManagerWidget::setupUi()
     toolbar->addWidget(m_installBtn);
     toolbar->addWidget(m_removeBtn);
     toolbar->addStretch();
+    toolbar->addWidget(new QLabel(tr("Sort by:"), this));
+    m_sortCombo = new QComboBox(this);
+    m_sortCombo->addItem(tr("Name"));
+    m_sortCombo->addItem(tr("Size"));
+    toolbar->addWidget(m_sortCombo);
 
-    m_installedList = new QListWidget(this);
+    // Installed apps as a tree grouped by the drive they live on, like the File
+    // Manager's per-drive listing.
+    m_appTree = new QTreeWidget(this);
+    m_appTree->setHeaderLabels({ tr("Application"), tr("Size") });
+    m_appTree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_appTree->header()->setStretchLastSection(false);
+    m_appTree->setRootIsDecorated(true);
 
     m_statusLabel = new QLabel(this);
     m_progress    = new QProgressBar(this);
@@ -55,15 +117,20 @@ void AppManagerWidget::setupUi()
 
     root->addLayout(toolbar);
     root->addWidget(new QLabel(tr("<b>Installed Applications</b>"), this));
-    root->addWidget(m_installedList, 1);
+    root->addWidget(m_appTree, 1);
     root->addWidget(m_statusLabel);
     root->addWidget(m_progress);
 
     connect(m_refreshBtn, &QPushButton::clicked, this, &AppManagerWidget::onRefreshInstalled);
     connect(m_installBtn, &QPushButton::clicked, this, &AppManagerWidget::onInstallFromFile);
     connect(m_removeBtn,  &QPushButton::clicked, this, &AppManagerWidget::onRemoveApp);
-    connect(m_installedList, &QListWidget::currentRowChanged,
-            this, [this](int row) { m_removeBtn->setEnabled(row >= 0); });
+    connect(m_sortCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) { applyAppSort(); });
+    connect(m_appTree, &QTreeWidget::currentItemChanged, this,
+            [this](QTreeWidgetItem *item) {
+        // Only leaf app rows carry a path in UserRole; drive group rows don't.
+        m_removeBtn->setEnabled(item && !item->data(0, Qt::UserRole).toString().isEmpty());
+    });
 }
 
 void AppManagerWidget::onDeviceConnected()
@@ -75,7 +142,7 @@ void AppManagerWidget::onDeviceConnected()
 
 void AppManagerWidget::onDeviceDisconnected()
 {
-    m_installedList->clear();
+    m_appTree->clear();
     m_refreshBtn->setEnabled(false);
     m_installBtn->setEnabled(false);
     m_removeBtn->setEnabled(false);
@@ -84,7 +151,7 @@ void AppManagerWidget::onDeviceDisconnected()
 
 void AppManagerWidget::onRefreshInstalled()
 {
-    m_installedList->clear();
+    m_appTree->clear();
     m_removeBtn->setEnabled(false);
 
     // Installed applications are files on the device — NOT running processes (the
@@ -120,6 +187,20 @@ void AppManagerWidget::onRefreshInstalled()
         if (fs->devinfo(letter.at(0).toLatin1(), info) != RFSV::E_PSI_GEN_NONE) continue;
         if (info.getMediaType() == MediaType::kROM) continue;   // built-in apps
 
+        // Create the drive group lazily so drives with no apps don't clutter it.
+        QTreeWidgetItem *driveItem = nullptr;
+        auto driveGroup = [&]() -> QTreeWidgetItem * {
+            if (!driveItem) {
+                driveItem = new QTreeWidgetItem(m_appTree);
+                driveItem->setText(0, tr("Drive %1:").arg(letter));
+                driveItem->setFlags(Qt::ItemIsEnabled);   // group header, not selectable
+                QFont f = driveItem->font(0);
+                f.setBold(true);
+                driveItem->setFont(0, f);
+            }
+            return driveItem;
+        };
+
         PlpDir entries;
         if (isSibo) {
             // SIBO: application files in \APP\ (where this tool installs them too).
@@ -130,8 +211,13 @@ void AppManagerWidget::onRefreshInstalled()
                 const QString name = QString::fromStdString(e.getName());
                 if (!name.endsWith(QLatin1String(".app"), Qt::CaseInsensitive) &&
                     !name.endsWith(QLatin1String(".opa"), Qt::CaseInsensitive)) continue;
-                auto *item = new QListWidgetItem(tr("%1  (%2:)").arg(name, letter), m_installedList);
-                item->setData(Qt::UserRole, appDir + name);
+                const qlonglong sz = static_cast<qlonglong>(e.getSize());
+                auto *item = new AppTreeItem(driveGroup());
+                item->setText(0, name);
+                item->setText(1, humanSize(sz));
+                item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
+                item->setData(1, AppTreeItem::SortKeyRole, sz);
+                item->setData(0, Qt::UserRole, appDir + name);
                 ++count;
             }
         } else {
@@ -142,17 +228,33 @@ void AppManagerWidget::onRefreshInstalled()
                 if (!e.isDirectory()) continue;
                 const QString name = QString::fromStdString(e.getName());
                 if (name == QLatin1String(".") || name == QLatin1String("..")) continue;
-                auto *item = new QListWidgetItem(tr("%1  (%2:)").arg(name, letter), m_installedList);
-                item->setData(Qt::UserRole, appsDir + name + QLatin1Char('\\'));
+                const QString appPath = appsDir + name + QLatin1Char('\\');
+                const qlonglong sz = folderSize(fs, appPath);
+                auto *item = new AppTreeItem(driveGroup());
+                item->setText(0, name);
+                item->setText(1, humanSize(sz));
+                item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
+                item->setData(1, AppTreeItem::SortKeyRole, sz);
+                item->setData(0, Qt::UserRole, appPath);
                 ++count;
             }
         }
     }
 
-    m_installedList->sortItems();
+    m_appTree->expandAll();
+    applyAppSort();
     m_statusLabel->setText(count == 0
         ? tr("No installed applications found.")
         : tr("%1 installed application(s)").arg(count));
+}
+
+void AppManagerWidget::applyAppSort()
+{
+    // Name → A→Z; Size → largest first (more useful for reclaiming space).
+    if (m_sortCombo->currentIndex() == 1)
+        m_appTree->sortItems(1, Qt::DescendingOrder);
+    else
+        m_appTree->sortItems(0, Qt::AscendingOrder);
 }
 
 void AppManagerWidget::onInstallFromFile()
@@ -282,11 +384,11 @@ void AppManagerWidget::finishInstall(bool ok, const QString &message)
 
 void AppManagerWidget::onRemoveApp()
 {
-    auto *item = m_installedList->currentItem();
-    if (!item) return;
+    auto *item = m_appTree->currentItem();
+    if (!item || item->data(0, Qt::UserRole).toString().isEmpty()) return;   // drive group
     QMessageBox::information(this, tr("Remove Application"),
         tr("Removing '%1' requires manually deleting the application files "
            "from the Psion using the File Manager.\n\n"
            "EPOC SIS uninstall support is planned for a future release.")
-        .arg(item->text()));
+        .arg(item->text(0)));
 }

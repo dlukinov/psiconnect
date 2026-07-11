@@ -5,8 +5,9 @@
 class ConnectionManager;
 
 QT_BEGIN_NAMESPACE
-class QListWidget;
-class QListWidgetItem;
+class QTreeWidget;
+class QTreeWidgetItem;
+class QComboBox;
 class QPushButton;
 class QLabel;
 class QProgressBar;
@@ -37,10 +38,13 @@ private:
     void setupUi();
     /** Finish an async install: reset the UI, report the result, refresh on success. */
     void finishInstall(bool ok, const QString &message);
+    /** Re-sort the installed-apps tree per the current "Sort by" selection. */
+    void applyAppSort();
 
     ConnectionManager *m_connectionManager;
 
-    QListWidget  *m_installedList;
+    QTreeWidget  *m_appTree;      // installed apps, grouped by drive
+    QComboBox    *m_sortCombo;    // sort by name or size
     QPushButton  *m_refreshBtn;
     QPushButton  *m_installBtn;
     QPushButton  *m_removeBtn;
