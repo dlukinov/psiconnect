@@ -12,12 +12,14 @@
 #include "psiprocess.h"
 #include "psion.h"
 #include "sisfile.h"
+#include "sisfilerecord.h"
 #include "sisinstaller.h"
 
 #include <QCoreApplication>
 #include <QFile>
 #include <QInputDialog>
 #include <QStringList>
+#include <QTemporaryFile>
 
 #include <functional>
 
@@ -668,9 +670,147 @@ void AppManagerWidget::onRemoveApp()
     auto *item = m_appTree->currentItem();
     if (!item || item->data(0, Qt::UserRole).toString().isEmpty()) return;   // drive group
     if (item->data(0, Qt::UserRole + 1).toBool()) return;   // ROM app — not removable
-    QMessageBox::information(this, tr("Remove Application"),
-        tr("Removing '%1' requires manually deleting the application files "
-           "from the Psion using the File Manager.\n\n"
-           "EPOC SIS uninstall support is planned for a future release.")
-        .arg(item->text(0)));
+    if (!m_connectionManager->isConnected() || m_scanning) return;
+
+    RFSV *fs = m_connectionManager->connection()->rfsvHandle();
+    if (!fs) return;
+
+    const QString appName = item->text(0);
+    const QString path    = item->data(0, Qt::UserRole).toString();
+
+    auto *profile = m_connectionManager->activeProfile();
+    if (profile && profile->platform() == PsionPlatform::SIBO) {
+        // SIBO: the item is the .app/.opa file itself — just delete it.
+        if (QMessageBox::question(this, tr("Remove Application"),
+                tr("Remove %1 from the device?").arg(appName),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+            return;
+        m_connectionManager->setDeviceBusy(true);
+        const Enum<RFSV::errs> err = fs->remove(path.toLatin1().constData());
+        m_connectionManager->setDeviceBusy(false);
+        if (err == RFSV::E_PSI_GEN_NONE) {
+            m_statusLabel->setText(tr("Removed %1.").arg(appName));
+            m_needsRefresh = true;
+            onRefreshInstalled();
+        } else {
+            QMessageBox::warning(this, tr("Remove Failed"),
+                tr("Could not remove %1 (error %2).")
+                    .arg(appName, QString::fromStdString(err.toString())));
+        }
+        return;
+    }
+
+    uninstallEpocApp(fs, path, appName);
+}
+
+void AppManagerWidget::uninstallEpocApp(RFSV *fs, const QString &appFolder,
+                                        const QString &appName)
+{
+    // Match residual paths that may be drive-substituted ('!' or a letter) by
+    // comparing the drive-less remainder of the path.
+    auto stripDrive = [](const QString &p) -> QString {
+        return (p.size() >= 2 && p[1] == QLatin1Char(':')) ? p.mid(2) : p;
+    };
+    const QString folderKey = stripDrive(appFolder);   // e.g. \System\Apps\Foo\
+
+    bool canceled = false, declined = false, removed = false;
+    QString matchedResidual;      // device path of the residual .sis that owns this app
+    QByteArray matchedBytes;      // its bytes (kept alive for the uninstall)
+    {
+        m_scanning = true;
+        m_connectionManager->setDeviceBusy(true);
+        struct Scope {
+            bool *flag; ConnectionManager *cm;
+            ~Scope() { *flag = false; cm->setDeviceBusy(false); }
+        } scope{&m_scanning, m_connectionManager};
+
+        QProgressDialog dlg(tr("Removing %1…").arg(appName), tr("Cancel"), 0, 0, this);
+        dlg.setWindowTitle(tr("App Manager"));
+        dlg.setWindowModality(Qt::ApplicationModal);
+        dlg.setMinimumDuration(0);
+        dlg.setValue(0);
+
+        // Find the installed package that put files under this app's folder, by
+        // scanning the residual .sis files in C:\System\Install\.
+        const QString installDir = QStringLiteral("C:\\System\\Install\\");
+        PlpDir residuals;
+        if (fs->dir(installDir.toLatin1().constData(), residuals) == RFSV::E_PSI_GEN_NONE) {
+            for (auto &e : residuals) {
+                if (dlg.wasCanceled()) { canceled = true; break; }
+                if (!m_connectionManager->isConnected()) break;
+                const QString name = QString::fromLatin1(e.getName());
+                if (!name.endsWith(QLatin1String(".sis"), Qt::CaseInsensitive)) continue;
+                dlg.setLabelText(tr("Removing %1…\n\nChecking %2").arg(appName, name));
+                QCoreApplication::processEvents();
+
+                const QString devicePath = installDir + name;
+                QTemporaryFile tmp;
+                if (!tmp.open()) continue;
+                const QString local = tmp.fileName();
+                tmp.close();
+                if (fs->copyFromPsion(devicePath.toLatin1().constData(),
+                                      local.toLatin1().constData(), nullptr, nullptr)
+                        != RFSV::E_PSI_GEN_NONE)
+                    continue;
+                QFile lf(local);
+                if (!lf.open(QIODevice::ReadOnly)) continue;
+                const QByteArray bytes = lf.readAll();
+                lf.close();
+                if (bytes.isEmpty()) continue;
+
+                SISFile pkg;
+                if (pkg.fillFrom(reinterpret_cast<uint8_t *>(const_cast<char *>(bytes.constData())),
+                                 bytes.size()) != SIS_OK)
+                    continue;
+                bool hit = false;
+                for (int i = 0; i < pkg.m_header.m_nfiles && !hit; ++i) {
+                    uint8_t *dp = pkg.m_fileRecords[i].getDestPtr();
+                    if (!dp) continue;
+                    const QString dest = QString::fromLatin1(
+                        reinterpret_cast<const char *>(dp), pkg.m_fileRecords[i].m_destLength);
+                    if (stripDrive(dest).startsWith(folderKey, Qt::CaseInsensitive))
+                        hit = true;
+                }
+                if (hit) { matchedResidual = devicePath; matchedBytes = bytes; break; }
+            }
+        }
+
+        if (!canceled && !matchedResidual.isEmpty()) {
+            SISFile pkg;
+            pkg.fillFrom(reinterpret_cast<uint8_t *>(matchedBytes.data()), matchedBytes.size());
+            const auto btn = QMessageBox::question(&dlg, tr("Remove Application"),
+                tr("Remove %1?\n\nThis deletes the %2 file(s) it installed and its "
+                   "uninstall record. Files you created are not affected.")
+                    .arg(appName).arg(pkg.m_header.m_installationFiles),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (btn == QMessageBox::Yes) {
+                dlg.setLabelText(tr("Removing %1…").arg(appName));
+                QCoreApplication::processEvents();
+                AppInstallPsion psion(fs);
+                SISInstaller inst;
+                inst.setPsion(&psion);
+                inst.uninstall(&pkg);                              // delete installed files
+                fs->remove(matchedResidual.toLatin1().constData()); // delete the residual .sis
+                removed = true;
+            } else {
+                declined = true;
+            }
+        }
+        dlg.close();
+    }   // busy flags released here
+
+    if (canceled) {
+        m_statusLabel->setText(tr("Removal of %1 canceled.").arg(appName));
+    } else if (declined) {
+        m_statusLabel->setText(tr("Removal of %1 canceled.").arg(appName));
+    } else if (removed) {
+        m_statusLabel->setText(tr("Removed %1.").arg(appName));
+        m_needsRefresh = true;
+        onRefreshInstalled();
+    } else {
+        QMessageBox::information(this, tr("Remove Application"),
+            tr("%1 has no .sis uninstall record on the device — it may have been "
+               "copied there manually rather than installed from a package.\n\n"
+               "You can delete its files in the File Manager.").arg(appName));
+    }
 }

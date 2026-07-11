@@ -58,6 +58,9 @@ private:
     /** Install an EPOC .sis package in-process (parse + copy over the live
      *  connection), with a drive picker and a cancellable progress dialog. */
     void installEpocSis(const QString &filePath);
+    /** Uninstall an EPOC app by finding the residual .sis in \System\Install\
+     *  that installed it and removing the files it recorded. */
+    void uninstallEpocApp(RFSV *fs, const QString &appFolder, const QString &appName);
     /** Re-sort the installed-apps tree per the current "Sort by" selection. */
     void applyAppSort();
     /** Rebuild the tree from m_apps, honouring the "Show ROM apps" filter. No I/O. */

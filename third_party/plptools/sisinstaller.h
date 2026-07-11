@@ -67,6 +67,13 @@ public:
     SISFile* findInstalled(SISFile* file);
 
     /**
+     * PsiConnect: remove the files an installed package recorded in its residual
+     * .sis (EPOC-style uninstall). setPsion() must be called first. Does not
+     * delete the residual .sis itself — the caller does that.
+     */
+    void uninstall(SISFile* sisFile);
+
+    /**
      * Set the base pointer to the list of already installed
      * applications, so we don't have to scan it for every sis
      * component.
@@ -126,8 +133,6 @@ private:
     void loadPsionSis(const char* name);
 
     void removeFile(SISFileRecord* fileRecord);
-
-    void uninstall(SISFile* sisFile);
 
     void uninstallFile(SISFileRecord* fileRecord);
 
