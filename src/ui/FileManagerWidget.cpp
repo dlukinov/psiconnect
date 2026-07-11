@@ -33,31 +33,51 @@
 
 namespace {
 
+// Compact, fixed-position flags à la Linux "rwx": one column per attribute,
+// a letter when set and '-' when not, so they line up down the column.
+//   d = directory   r = read-only   h = hidden   s = system   a = archive
 QString formatAttributes(uint32_t attr)
 {
-    QStringList flags;
-    if (attr & RFSV::PSI_A_DIR)        flags << QStringLiteral("DIR");
-    if (attr & RFSV::PSI_A_RDONLY)     flags << QStringLiteral("R");
-    if (attr & RFSV::PSI_A_HIDDEN)     flags << QStringLiteral("H");
-    if (attr & RFSV::PSI_A_SYSTEM)     flags << QStringLiteral("S");
-    if (attr & RFSV::PSI_A_ARCHIVE)    flags << QStringLiteral("A");
-    if (attr & RFSV::PSI_A_VOLUME)     flags << QStringLiteral("VOL");
-    if (attr & RFSV::PSI_A_NORMAL)     flags << QStringLiteral("N");
-    if (attr & RFSV::PSI_A_TEMP)       flags << QStringLiteral("TMP");
-    if (attr & RFSV::PSI_A_COMPRESSED) flags << QStringLiteral("CMP");
-    if (attr & RFSV::PSI_A_READ)       flags << QStringLiteral("READ");
-    if (attr & RFSV::PSI_A_EXEC)       flags << QStringLiteral("EXEC");
-    if (attr & RFSV::PSI_A_STREAM)     flags << QStringLiteral("STRM");
-    if (attr & RFSV::PSI_A_TEXT)       flags << QStringLiteral("TXT");
-    return flags.join(QLatin1Char(' '));
+    auto f = [attr](uint32_t bit, char c) -> QChar {
+        return (attr & bit) ? QLatin1Char(c) : QLatin1Char('-');
+    };
+    QString s;
+    s += f(RFSV::PSI_A_DIR,     'd');
+    s += f(RFSV::PSI_A_RDONLY,  'r');
+    s += f(RFSV::PSI_A_HIDDEN,  'h');
+    s += f(RFSV::PSI_A_SYSTEM,  's');
+    s += f(RFSV::PSI_A_ARCHIVE, 'a');
+    return s;
 }
 
-QString formatModified(PlpDirent &entry)
+QDateTime modifiedTime(PlpDirent &entry)
 {
     const time_t t = entry.getPsiTime().getTime();
-    if (t <= 0) return QString();
-    return QDateTime::fromSecsSinceEpoch(static_cast<qint64>(t)).toString(Qt::ISODate);
+    if (t <= 0) return QDateTime();
+    return QDateTime::fromSecsSinceEpoch(static_cast<qint64>(t));
 }
+
+// Tree item that sorts columns by their real value, not their display text:
+// Size numerically (so "9" < "10") and Modified by timestamp. Name/Attributes
+// fall back to a case-insensitive text compare. The typed value for the Size
+// and Modified columns is stashed under SortKeyRole.
+class FileTreeItem : public QTreeWidgetItem
+{
+public:
+    using QTreeWidgetItem::QTreeWidgetItem;
+    enum { SortKeyRole = Qt::UserRole + 10 };
+
+    bool operator<(const QTreeWidgetItem &other) const override
+    {
+        const QTreeWidget *tw = treeWidget();
+        const int col = tw ? tw->sortColumn() : 0;
+        if (col == 1)   // Size
+            return data(1, SortKeyRole).toLongLong() < other.data(1, SortKeyRole).toLongLong();
+        if (col == 2)   // Modified
+            return data(2, SortKeyRole).toDateTime() < other.data(2, SortKeyRole).toDateTime();
+        return text(col).compare(other.text(col), Qt::CaseInsensitive) < 0;
+    }
+};
 
 }
 
@@ -101,6 +121,9 @@ void FileManagerWidget::setupUi()
     m_tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_tree->setRootIsDecorated(true);
     m_tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    // Click a column header to sort; each expanded level sorts independently.
+    m_tree->setSortingEnabled(true);
+    m_tree->sortByColumn(0, Qt::AscendingOrder);
 
     m_statusLabel = new QLabel(this);
     m_progressBar = new QProgressBar(this);
@@ -219,9 +242,10 @@ void FileManagerWidget::refreshDrives()
         Drive driveInfo;
         if (fs->devinfo(letter, driveInfo) != RFSV::E_PSI_GEN_NONE) continue;
 
-        auto *driveItem = new QTreeWidgetItem(m_tree);
+        auto *driveItem = new FileTreeItem(m_tree);
         driveItem->setText(0, QString(QLatin1Char(letter)) + QLatin1String(":"));
         driveItem->setText(1, QString::number(driveInfo.getSize() / 1024) + QLatin1String(" KB total"));
+        driveItem->setData(1, FileTreeItem::SortKeyRole, static_cast<qlonglong>(driveInfo.getSize()));
         driveItem->setData(0, Qt::UserRole, QString(QLatin1Char(letter)));
         // Placeholder child to show expand arrow
         driveItem->addChild(new QTreeWidgetItem({ tr("Loading…") }));
@@ -262,7 +286,7 @@ void FileManagerWidget::populateDirectory(QTreeWidgetItem *parent, const QString
         return;
 
     for (auto entry : entries) {
-        auto *item = new QTreeWidgetItem(parent);
+        auto *item = new FileTreeItem(parent);
         // Decode for the visible name; keep the device's raw bytes (byte-exact via
         // Latin-1) for the stored path so Get/Delete address the right file.
         const QString displayName = decodeDeviceName(entry.getName());
@@ -270,7 +294,12 @@ void FileManagerWidget::populateDirectory(QTreeWidgetItem *parent, const QString
         const bool isDir = entry.isDirectory();
         item->setText(0, displayName);
         item->setText(1, isDir ? QStringLiteral("<DIR>") : QString::number(entry.getSize()));
-        item->setText(2, formatModified(entry));
+        // Sort keys: directories get size -1 so they group ahead of files by size.
+        item->setData(1, FileTreeItem::SortKeyRole,
+                      isDir ? static_cast<qlonglong>(-1) : static_cast<qlonglong>(entry.getSize()));
+        const QDateTime mtime = modifiedTime(entry);
+        item->setText(2, mtime.isValid() ? mtime.toString(Qt::ISODate) : QString());
+        item->setData(2, FileTreeItem::SortKeyRole, mtime);
         item->setText(3, formatAttributes(entry.getAttr()));
         if (isDir) {
             item->setData(0, Qt::UserRole + 1, path + rawName + QLatin1Char('\\'));
