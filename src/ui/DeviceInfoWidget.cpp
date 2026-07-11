@@ -93,7 +93,9 @@ void DeviceInfoWidget::addRow(QGridLayout *grid, int row,
 {
     auto *lbl = new QLabel(label, grid->parentWidget());
     lbl->setStyleSheet(QStringLiteral("color: gray; font-size: 11px;"));
-    grid->addWidget(lbl,         row, 0, Qt::AlignRight | Qt::AlignVCenter);
+    // Left-align so every label (and the full-width bars) share the same left
+    // edge; right-alignment pushed shorter labels like "Main battery:" inward.
+    grid->addWidget(lbl,         row, 0, Qt::AlignLeft | Qt::AlignVCenter);
     grid->addWidget(valueWidget, row, 1);
 }
 
