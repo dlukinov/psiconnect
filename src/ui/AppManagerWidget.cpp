@@ -10,6 +10,16 @@
 #include "drive.h"
 #include "Enum.h"
 #include "psiprocess.h"
+#include "psion.h"
+#include "sisfile.h"
+#include "sisinstaller.h"
+
+#include <QCoreApplication>
+#include <QFile>
+#include <QInputDialog>
+#include <QStringList>
+
+#include <functional>
 
 #include <QFileInfo>
 
@@ -25,7 +35,6 @@
 #include <QLabel>
 #include <QLocale>
 #include <QMessageBox>
-#include <QProcess>
 #include <QProgressBar>
 #include <QProgressDialog>
 #include <QTimer>
@@ -80,6 +89,100 @@ qlonglong appFolderSize(RFSV *fs, const QString &dirPath, bool *hasApp)
         total += static_cast<qlonglong>(e.getSize());
     }
     return total;
+}
+
+// Adapts plptools' Psion install proxy onto our already-open RFSV connection,
+// instead of letting it dial ncpd itself (a second session). Every device
+// method delegates to our RFSV handle; connect()/disconnect() are no-ops so the
+// installer never touches the underlying connection lifetime. copyToPsion routes
+// its progress/abort callback through onProgress so the GUI can show progress
+// and cancel a running install.
+class AppInstallPsion : public Psion
+{
+public:
+    explicit AppInstallPsion(RFSV *fs) : m_fs(fs) { s_active = this; }
+    ~AppInstallPsion() override { if (s_active == this) s_active = nullptr; }
+
+    // Return false from here to abort the running copy. Cumulative bytes copied
+    // for the current file are passed in.
+    std::function<bool(quint64)> onProgress;
+
+    bool connect() override { return m_fs != nullptr; }
+    void disconnect() override {}   // we do not own the connection
+
+    Enum<RFSV::errs> copyFromPsion(const char *const from, int fd, cpCallback_t) override
+        { return m_fs->copyFromPsion(from, fd, &AppInstallPsion::progressThunk); }
+
+    Enum<RFSV::errs> copyToPsion(const char *const from, const char *const to,
+                                 void *, cpCallback_t) override
+        { return m_fs->copyToPsion(from, to, this, &AppInstallPsion::progressThunk); }
+
+    Enum<RFSV::errs> devinfo(const char drive, Drive &d) override
+        { return m_fs->devinfo(drive, d); }
+    Enum<RFSV::errs> devlist(uint32_t &devbits) override
+        { return m_fs->devlist(devbits); }
+    Enum<RFSV::errs> dir(const char *dir, PlpDir &files) override
+        { return m_fs->dir(dir, files); }
+    Enum<RFSV::errs> mkdir(const char *dir) override
+        { return m_fs->mkdir(dir); }
+    void remove(const char *name) override { m_fs->remove(name); }
+
+    bool dirExists(const char *name) override
+    {
+        RFSVDirHandle h;
+        const bool ok = (m_fs->opendir(RFSV::PSI_A_ARCHIVE, name, h) == RFSV::E_PSI_GEN_NONE);
+        if (ok) m_fs->closedir(h);
+        return ok;
+    }
+
+private:
+    // copyToPsion passes `this` as the cookie; copyFromPsion(fd) passes null, so
+    // fall back to the single active installer (only one install runs at a time).
+    static int progressThunk(void *cookie, uint32_t bytes)
+    {
+        auto *self = cookie ? static_cast<AppInstallPsion *>(cookie) : s_active;
+        if (self && self->onProgress)
+            return self->onProgress(bytes) ? 1 : 0;   // 0 aborts the transfer
+        return 1;
+    }
+
+    RFSV *m_fs;
+    static AppInstallPsion *s_active;
+};
+
+AppInstallPsion *AppInstallPsion::s_active = nullptr;
+
+// Ask which writable drive to install to (ROM excluded). Returns the chosen
+// drive letter, or 0 if the user cancels.
+char chooseInstallDrive(QWidget *parent, RFSV *fs, char suggested)
+{
+    uint32_t bits = 0;
+    QStringList labels;
+    QList<char> letters;
+    if (fs->devlist(bits) == RFSV::E_PSI_GEN_NONE) {
+        for (int i = 0; i < 26; ++i) {
+            if (!(bits & (1u << i))) continue;
+            Drive info;
+            if (fs->devinfo(static_cast<char>('A' + i), info) != RFSV::E_PSI_GEN_NONE) continue;
+            if (info.getMediaType() == MediaType::kROM) continue;   // can't install to ROM
+            const char letter = static_cast<char>('A' + i);
+            labels  << QObject::tr("%1:  (%2 free)").arg(QChar::fromLatin1(letter),
+                        humanSize(static_cast<qlonglong>(info.getSpace())));
+            letters << letter;
+        }
+    }
+    if (letters.isEmpty())  return 'C';              // no info; default internal disk
+    if (letters.size() == 1) return letters.first();
+
+    int def = letters.indexOf(suggested);
+    if (def < 0) def = letters.indexOf('C');
+    if (def < 0) def = 0;
+    bool ok = false;
+    const QString choice = QInputDialog::getItem(parent, QObject::tr("Install Location"),
+        QObject::tr("Install to which drive?"), labels, def, false, &ok);
+    if (!ok) return 0;
+    const int idx = labels.indexOf(choice);
+    return (idx >= 0) ? letters[idx] : 'C';
 }
 
 }  // namespace
@@ -396,7 +499,7 @@ void AppManagerWidget::applyAppSort()
 
 void AppManagerWidget::onInstallFromFile()
 {
-    if (m_installer) return;   // an install is already running
+    if (m_scanning) return;   // a device operation is already running
 
     const QString filePath = QFileDialog::getOpenFileName(
         this, tr("Select Application Package"),
@@ -408,72 +511,7 @@ void AppManagerWidget::onInstallFromFile()
     const bool isEpoc = !profile || (profile->platform() == PsionPlatform::EPOC);
 
     if (isEpoc) {
-        // sisinstall connects to ncpd on the default plptools port and can't be
-        // told another, so it only works when our ncpd is on the default port.
-        if (AppSettings::ncpdPort() != PlpConnection::DEFAULT_PORT) {
-            QMessageBox::warning(this, tr("Installation"),
-                tr("Installing .sis packages uses the external <b>sisinstall</b> tool, "
-                   "which only connects to the default ncpd port %1. Your ncpd port is "
-                   "set to %2.\n\nSet the port back to %1 in Connection → ncpd Settings "
-                   "to install .sis packages.")
-                   .arg(PlpConnection::DEFAULT_PORT).arg(AppSettings::ncpdPort()));
-            return;
-        }
-
-        // Run sisinstall ASYNCHRONOUSLY. A synchronous waitForFinished() blocked
-        // the event loop for up to 2 minutes — freezing the whole app and leaving
-        // the file dialog hanging — and a crash in sisinstall was indistinguishable
-        // from a hang. Drive it via signals instead so the UI stays responsive.
-        m_installTimedOut = false;
-        m_installer = new QProcess(this);
-        m_installer->setProcessChannelMode(QProcess::MergedChannels);   // errors go to stdout
-
-        connect(m_installer, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-                this, [this](int exitCode, QProcess::ExitStatus status) {
-            const QString output = QString::fromLocal8Bit(m_installer->readAll()).trimmed();
-            if (m_installTimedOut) {
-                finishInstall(false, tr("sisinstall did not finish in time and was terminated."));
-            } else if (status == QProcess::CrashExit) {
-                finishInstall(false, tr("sisinstall crashed while processing this package — the "
-                    "file may be incompatible or trigger a bug in the installer. PsiConnect is "
-                    "unaffected.%1").arg(output.isEmpty() ? QString()
-                                                          : QStringLiteral("\n\n") + output));
-            } else {
-                // sisinstall returns 0 even on failure and prints errors to stdout,
-                // so also treat known failure phrases as failures.
-                static const QStringList kFail = {
-                    QStringLiteral("Could not"), QStringLiteral("Couldn't"),
-                    QStringLiteral("No such file"), QStringLiteral("bad uid"),
-                    QStringLiteral("Error ") };
-                bool failed = exitCode != 0;
-                for (const QString &m : kFail)
-                    if (output.contains(m, Qt::CaseInsensitive)) { failed = true; break; }
-                if (!failed)
-                    finishInstall(true, tr("Installation successful."));
-                else
-                    finishInstall(false, tr("sisinstall could not install the package.\n\n%1")
-                                         .arg(output.isEmpty() ? tr("(no output)") : output));
-            }
-        });
-        connect(m_installer, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
-            if (e == QProcess::FailedToStart)   // finished() does not fire in this case
-                finishInstall(false, tr("Could not launch 'sisinstall' — is plptools installed and on PATH?"));
-        });
-
-        // Watchdog: kill a hung install after 2 minutes (without blocking the UI).
-        QProcess *proc = m_installer;
-        QTimer::singleShot(120000, this, [this, proc]() {
-            if (m_installer == proc && proc->state() == QProcess::Running) {
-                m_installTimedOut = true;
-                proc->kill();
-            }
-        });
-
-        m_progress->setRange(0, 0);   // indeterminate (busy) while it runs
-        m_progress->setVisible(true);
-        m_installBtn->setEnabled(false);
-        m_statusLabel->setText(tr("Installing %1…").arg(QFileInfo(filePath).fileName()));
-        m_installer->start(QStringLiteral("sisinstall"), { filePath });
+        installEpocSis(filePath);
     } else {
         // SIBO: copy the .app file to the device via RFSV (small; runs inline).
         m_progress->setVisible(true);
@@ -499,23 +537,92 @@ void AppManagerWidget::onInstallFromFile()
     }
 }
 
-void AppManagerWidget::finishInstall(bool ok, const QString &message)
+void AppManagerWidget::installEpocSis(const QString &filePath)
 {
-    m_progress->setVisible(false);
-    m_progress->setRange(0, 100);   // restore determinate range
-    m_installBtn->setEnabled(true);
-    if (m_installer) {
-        m_installer->deleteLater();
-        m_installer = nullptr;
-    }
-    m_installTimedOut = false;
+    if (!m_connectionManager->isConnected() || m_scanning) return;
+    RFSV *fs = m_connectionManager->connection()->rfsvHandle();
+    if (!fs) { QMessageBox::warning(this, tr("Install"), tr("Not connected.")); return; }
 
-    if (ok) {
-        m_statusLabel->setText(message);
-        onRefreshInstalled();
+    // Load the package into memory.
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        QMessageBox::warning(this, tr("Install"), tr("Could not open %1.").arg(filePath));
+        return;
+    }
+    QByteArray data = file.readAll();
+    file.close();
+    if (data.isEmpty()) {
+        QMessageBox::warning(this, tr("Install"), tr("The package file is empty."));
+        return;
+    }
+
+    // Parse the SIS package in-process (no external sisinstall — the packaged tool
+    // stack-smashes on every file). createCRCTable() fills a static table the
+    // parser needs; calling it again is harmless.
+    createCRCTable();
+    uint8_t *buf = reinterpret_cast<uint8_t *>(data.data());
+    SISFile sisFile;
+    if (sisFile.fillFrom(buf, data.size()) != SIS_OK) {
+        QMessageBox::warning(this, tr("Install"),
+            tr("This is not a valid EPOC .sis package, or it is corrupted."));
+        return;
+    }
+    const QString appName =
+        QString::fromLatin1(reinterpret_cast<const char *>(sisFile.getName()));
+
+    // Choose the target drive (ROM excluded); default to the package's suggestion.
+    const char drive = chooseInstallDrive(this, fs,
+                          static_cast<char>(sisFile.m_header.m_installationDrive));
+    if (drive == 0) return;   // user canceled
+
+    // Claim the connection for the whole install; the modal dialog also blocks the
+    // user from reaching Disconnect and tearing the connection down mid-install.
+    m_scanning = true;
+    m_connectionManager->setDeviceBusy(true);
+    struct Scope {
+        bool *flag; ConnectionManager *cm;
+        ~Scope() { *flag = false; cm->setDeviceBusy(false); }
+    } scope{&m_scanning, m_connectionManager};
+
+    QProgressDialog dlg(tr("Installing %1…").arg(appName), tr("Cancel"), 0, 0, this);
+    dlg.setWindowTitle(tr("App Manager"));
+    dlg.setWindowModality(Qt::ApplicationModal);
+    dlg.setMinimumDuration(0);
+    dlg.setValue(0);
+
+    // Route the installer's copy progress/abort through the dialog so the UI stays
+    // responsive during large copies and the user can cancel.
+    AppInstallPsion psion(fs);
+    bool canceled = false;
+    psion.onProgress = [&](quint64 bytes) -> bool {
+        dlg.setLabelText(tr("Installing %1…\n%2 copied to the device")
+                         .arg(appName, humanSize(static_cast<qlonglong>(bytes))));
+        QCoreApplication::processEvents();
+        if (dlg.wasCanceled()) { canceled = true; return false; }
+        return true;
+    };
+
+    SISInstaller installer;
+    installer.setPsion(&psion);
+    installer.setDrive(drive);
+    const SisRC rc = installer.run(&sisFile, buf, data.size());
+    dlg.close();
+
+    if (canceled) {
+        m_statusLabel->setText(tr("Installation of %1 canceled — it may be partially "
+                                  "installed; remove it and try again if needed.").arg(appName));
+    } else if (rc == SIS_OK) {
+        m_statusLabel->setText(tr("Installed %1 to drive %2:.")
+                               .arg(appName, QChar::fromLatin1(drive)));
+        m_needsRefresh = true;
+        // Refresh once busy is released (the scope clears it on return).
+        QTimer::singleShot(0, this, &AppManagerWidget::onRefreshInstalled);
+    } else if (rc == SIS_ABORTED) {
+        m_statusLabel->setText(tr("Installation of %1 was aborted.").arg(appName));
     } else {
         m_statusLabel->clear();
-        QMessageBox::warning(this, tr("Installation Failed"), message);
+        QMessageBox::warning(this, tr("Installation Failed"),
+            tr("Could not install %1 (SIS error %2).").arg(appName).arg(static_cast<int>(rc)));
     }
 }
 

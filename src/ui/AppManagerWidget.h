@@ -6,6 +6,8 @@
 
 class ConnectionManager;
 
+class RFSV;
+
 QT_BEGIN_NAMESPACE
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -14,7 +16,6 @@ class QCheckBox;
 class QPushButton;
 class QLabel;
 class QProgressBar;
-class QProcess;
 QT_END_NAMESPACE
 
 /**
@@ -54,8 +55,9 @@ private:
     };
 
     void setupUi();
-    /** Finish an async install: reset the UI, report the result, refresh on success. */
-    void finishInstall(bool ok, const QString &message);
+    /** Install an EPOC .sis package in-process (parse + copy over the live
+     *  connection), with a drive picker and a cancellable progress dialog. */
+    void installEpocSis(const QString &filePath);
     /** Re-sort the installed-apps tree per the current "Sort by" selection. */
     void applyAppSort();
     /** Rebuild the tree from m_apps, honouring the "Show ROM apps" filter. No I/O. */
@@ -71,9 +73,6 @@ private:
     QPushButton  *m_removeBtn;
     QLabel       *m_statusLabel;
     QProgressBar *m_progress;
-
-    QProcess     *m_installer{nullptr};   // async sisinstall run (nullptr when idle)
-    bool          m_installTimedOut{false};
 
     QVector<ScannedApp> m_apps;           // last scan result (cached for filtering)
     bool          m_needsRefresh{false};  // fresh connection not yet listed
