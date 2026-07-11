@@ -734,7 +734,10 @@ void AppManagerWidget::uninstallEpocApp(RFSV *fs, const QString &appFolder,
         // scanning the residual .sis files in C:\System\Install\.
         const QString installDir = QStringLiteral("C:\\System\\Install\\");
         PlpDir residuals;
-        if (fs->dir(installDir.toLatin1().constData(), residuals) == RFSV::E_PSI_GEN_NONE) {
+        // List with a trailing "*" — the form the App Manager scan already uses
+        // successfully; a bare "…\Install\" path lists nothing on EPOC.
+        const QByteArray dirPattern = (installDir + QLatin1Char('*')).toLatin1();
+        if (fs->dir(dirPattern.constData(), residuals) == RFSV::E_PSI_GEN_NONE) {
             for (auto &e : residuals) {
                 if (dlg.wasCanceled()) { canceled = true; break; }
                 if (!m_connectionManager->isConnected()) break;

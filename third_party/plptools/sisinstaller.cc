@@ -247,7 +247,9 @@ SISInstaller::loadInstalled()
         PlpDir files;
         Enum<RFSV::errs> res;
 
-        if ((res = m_psion->dir(SYSTEMINSTALL, files)) != RFSV::E_PSI_GEN_NONE)
+        // PsiConnect: list with a trailing "*"; a bare "…\install\" path lists
+        // nothing on EPOC (so the installed-package check would find nothing).
+        if ((res = m_psion->dir(SYSTEMINSTALL "*", files)) != RFSV::E_PSI_GEN_NONE)
                 {
                 return SIS_FAILED;
                 }
