@@ -50,6 +50,7 @@ private:
         QString   path;    // remote path kept for Remove
         qlonglong size;
         bool      isRom;   // built-in / read-only, cannot be removed
+        bool      isApp;   // a real application (has an .app/.aif), not a data folder
     };
 
     void setupUi();

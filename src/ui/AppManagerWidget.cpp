@@ -58,20 +58,27 @@ QString humanSize(qlonglong bytes)
     return QLocale::system().formattedDataSize(bytes);
 }
 
-// Sum the size of the files directly in an EPOC app folder — one dir call, so
-// the whole scan stays bounded (≈ one round-trip per installed app). A full
-// recursive walk was accurate but flooded the slow serial link. Most apps keep
-// their bulk in the folder root, so this is a good, cheap size proxy.
-qlonglong folderSize(RFSV *fs, const QString &dirPath)
+// Read an EPOC app folder once: sum the sizes of the files directly in it, and
+// report whether it actually holds an application (a *.app or *.aif file). A
+// single dir call keeps the scan bounded (≈ one round-trip per app). Folders
+// under \System\Apps\ without an application file are settings/data folders that
+// ROM apps write to C: (e.g. C:\System\Apps\Agenda\Agenda.ini) — not real apps.
+qlonglong appFolderSize(RFSV *fs, const QString &dirPath, bool *hasApp)
 {
+    if (hasApp) *hasApp = false;
     PlpDir entries;
     const QString pattern = dirPath + QLatin1String("*");
     if (fs->dir(pattern.toLatin1().constData(), entries) != RFSV::E_PSI_GEN_NONE)
         return 0;
     qlonglong total = 0;
-    for (auto &e : entries)
-        if (!e.isDirectory())
-            total += static_cast<qlonglong>(e.getSize());
+    for (auto &e : entries) {
+        if (e.isDirectory()) continue;
+        const QString name = QString::fromLatin1(e.getName());
+        if (hasApp && (name.endsWith(QLatin1String(".app"), Qt::CaseInsensitive) ||
+                       name.endsWith(QLatin1String(".aif"), Qt::CaseInsensitive)))
+            *hasApp = true;
+        total += static_cast<qlonglong>(e.getSize());
+    }
     return total;
 }
 
@@ -254,8 +261,9 @@ void AppManagerWidget::onRefreshInstalled()
                 const QString name = QString::fromStdString(e.getName());
                 if (!name.endsWith(QLatin1String(".app"), Qt::CaseInsensitive) &&
                     !name.endsWith(QLatin1String(".opa"), Qt::CaseInsensitive)) continue;
+                // The extension already identifies a real app.
                 m_apps.push_back({ letter, name, appDir + name,
-                                   static_cast<qlonglong>(e.getSize()), isRom });
+                                   static_cast<qlonglong>(e.getSize()), isRom, true });
             }
         } else {
             const QString appsDir = letter + QStringLiteral(":\\System\\Apps\\");
@@ -264,16 +272,20 @@ void AppManagerWidget::onRefreshInstalled()
                 if (!e.isDirectory()) continue;
                 const QString name = QString::fromStdString(e.getName());
                 if (name == QLatin1String(".") || name == QLatin1String("..")) continue;
+                // Whether this folder is really an app is confirmed in pass 2 (it
+                // must hold an .app/.aif). ROM folders are all real; default true
+                // so a canceled scan keeps as-yet-unverified folders.
                 m_apps.push_back({ letter, name, appsDir + name + QLatin1Char('\\'),
-                                   static_cast<qlonglong>(-1), isRom });
+                                   static_cast<qlonglong>(-1), isRom, true });
             }
         }
     }
 
-    // Pass 2 — size the removable EPOC app folders (one dir per app; the slow
-    // part). A modal, cancellable progress dialog keeps the UI responsive and
-    // lets a big device be aborted; bail if the device drops out while we pump
-    // events. ROM apps are skipped here.
+    // Pass 2 — read each removable EPOC app folder (one dir per app; the slow
+    // part): confirm it holds an application and measure its size. A modal,
+    // cancellable progress dialog keeps the UI responsive and lets a big device
+    // be aborted; bail if the device drops out while we pump events. ROM apps
+    // are skipped here (real by construction, and not sized).
     int toSize = 0;
     for (const auto &a : m_apps) if (a.size < 0 && !a.isRom) ++toSize;
     bool canceled = false;
@@ -288,11 +300,19 @@ void AppManagerWidget::onRefreshInstalled()
             if (a.size >= 0 || a.isRom) continue;
             if (dlg.wasCanceled()) { canceled = true; break; }
             if (!m_connectionManager->isConnected()) break;   // device dropped out
-            a.size = folderSize(fs, a.path);
+            bool hasApp = false;
+            a.size = appFolderSize(fs, a.path, &hasApp);
+            a.isApp = hasApp;   // folders without an .app/.aif are not real apps
             dlg.setValue(++done);   // modal setValue pumps the event loop
         }
         dlg.setValue(toSize);
     }
+
+    // Drop the settings/data folders that masquerade as apps (see appFolderSize).
+    QVector<ScannedApp> realApps;
+    realApps.reserve(m_apps.size());
+    for (const auto &a : m_apps) if (a.isApp) realApps.push_back(a);
+    m_apps = realApps;
 
     if (!m_connectionManager->isConnected()) {
         m_apps.clear();
