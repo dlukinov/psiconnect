@@ -6,8 +6,6 @@
 
 class ConnectionManager;
 
-class RFSV;
-
 QT_BEGIN_NAMESPACE
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -19,9 +17,9 @@ class QProgressBar;
 QT_END_NAMESPACE
 
 /**
- * App Manager page: install and remove applications on the connected Psion.
- * Uses sisinstall (plptools) for EPOC SIS packages, and the RFSV+RPCS
- * interface for raw file-based installation on SIBO devices.
+ * App Manager page: list, install and remove applications on the connected
+ * Psion. Install/remove are delegated to the shared SisInstaller (in-process
+ * .sis install/uninstall over RFSV; SIBO file copy/delete).
  */
 class AppManagerWidget : public QWidget
 {
@@ -55,12 +53,6 @@ private:
     };
 
     void setupUi();
-    /** Install an EPOC .sis package in-process (parse + copy over the live
-     *  connection), with a drive picker and a cancellable progress dialog. */
-    void installEpocSis(const QString &filePath);
-    /** Uninstall an EPOC app by finding the residual .sis in \System\Install\
-     *  that installed it and removing the files it recorded. */
-    void uninstallEpocApp(RFSV *fs, const QString &appFolder, const QString &appName);
     /** Re-sort the installed-apps tree per the current "Sort by" selection. */
     void applyAppSort();
     /** Rebuild the tree from m_apps, honouring the "Show ROM apps" filter. No I/O. */

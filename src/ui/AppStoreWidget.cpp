@@ -1,11 +1,7 @@
 #include "AppStoreWidget.h"
+#include "SisInstaller.h"
 #include "core/AppLibrary.h"
 #include "core/ConnectionManager.h"
-#include "core/PlpConnection.h"
-#include "core/PdaProfile.h"
-
-#include "rfsv.h"
-#include "Enum.h"
 
 #include <QComboBox>
 #include <QFileDialog>
@@ -15,7 +11,6 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
-#include <QProcess>
 #include <QPushButton>
 #include <QVBoxLayout>
 
@@ -164,40 +159,13 @@ void AppStoreWidget::onInstallToPda()
     if (!item) return;
     const auto &e = item->data(Qt::UserRole).value<AppEntry>();
 
-    auto *profile = m_connectionManager->activeProfile();
-    const bool isEpoc = !profile || (profile->platform() == PsionPlatform::EPOC);
-
-    m_statusLabel->setText(tr("Installing %1…").arg(e.name));
-
-    if (isEpoc) {
-        QProcess installer;
-        installer.start(QStringLiteral("sisinstall"),
-                        { QStringLiteral("127.0.0.1"),
-                          QString::number(PlpConnection::DEFAULT_PORT),
-                          e.sisFilePath });
-        installer.waitForFinished(30000);
-        if (installer.exitCode() == 0)
-            m_statusLabel->setText(tr("Installed %1 successfully.").arg(e.name));
-        else
-            QMessageBox::warning(this, tr("Installation Failed"),
-                tr("sisinstall exited with code %1.\n%2")
-                .arg(installer.exitCode())
-                .arg(QString::fromLocal8Bit(installer.readAllStandardError())));
-    } else {
-        RFSV *fs = m_connectionManager->connection()->rfsvHandle();
-        if (!fs) return;
-        const QFileInfo fi(e.sisFilePath);
-        const std::string dest = std::string("M:\\APP\\") + fi.fileName().toStdString();
-        const Enum<RFSV::errs> err = fs->copyToPsion(
-            e.sisFilePath.toStdString().c_str(), dest.c_str(), nullptr, nullptr);
-        if (err == RFSV::E_PSI_GEN_NONE)
-            m_statusLabel->setText(tr("Installed %1 to %2")
-                .arg(e.name, QString::fromStdString(dest)));
-        else
-            QMessageBox::warning(this, tr("Installation Failed"),
-                tr("Copy failed (error %1)").arg(
-                    QString::fromStdString(err.toString())));
-    }
+    // Install in-process over the live connection, shared with the App Manager
+    // (drive picker, duplicate check, progress dialog, result dialog).
+    SisInstaller installer(m_connectionManager, this);
+    if (installer.install(e.sisFilePath))
+        m_statusLabel->setText(tr("Installed %1.").arg(e.name));
+    else
+        m_statusLabel->clear();
 }
 
 void AppStoreWidget::onFilterChanged()

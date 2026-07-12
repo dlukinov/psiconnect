@@ -10,6 +10,7 @@ set(SOURCES
     core/NcpdProcess.cpp
     core/DeviceDetector.cpp
     core/AppLibrary.cpp
+    core/SisMetadata.cpp
     core/BackupManager.cpp
     core/LogBridge.cpp
     core/OpenFileGuard.cpp
@@ -49,6 +50,7 @@ set(SOURCES
     ui/OrganizerWidget.cpp
     ui/AppManagerWidget.cpp
     ui/AppStoreWidget.cpp
+    ui/SisInstaller.cpp
 
     # Resources
     resources/resources.qrc
@@ -62,6 +64,7 @@ set(HEADERS
     core/ConnectionManager.h
     core/DeviceDetector.h
     core/AppLibrary.h
+    core/SisMetadata.h
     core/BackupManager.h
     core/LogBridge.h
     core/OpenFileGuard.h
