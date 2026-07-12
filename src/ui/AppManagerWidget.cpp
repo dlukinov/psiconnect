@@ -713,6 +713,11 @@ void AppManagerWidget::uninstallEpocApp(RFSV *fs, const QString &appFolder,
     };
     const QString folderKey = stripDrive(appFolder);   // e.g. \System\Apps\Foo\
 
+    // fillFrom() validates a header CRC against this static table; without it
+    // every parse fails ("bad crc"). installEpocSis() sets it up too — but a
+    // fresh session (install, restart, uninstall) would not have run that yet.
+    createCRCTable();
+
     bool canceled = false, declined = false, removed = false;
     QString matchedResidual;      // device path of the residual .sis that owns this app
     QByteArray matchedBytes;      // its bytes (kept alive for the uninstall)
