@@ -690,6 +690,8 @@ void AppManagerWidget::onRemoveApp()
         m_connectionManager->setDeviceBusy(false);
         if (err == RFSV::E_PSI_GEN_NONE) {
             m_statusLabel->setText(tr("Removed %1.").arg(appName));
+            QMessageBox::information(this, tr("Application Removed"),
+                tr("%1 was removed from the device.").arg(appName));
             m_needsRefresh = true;
             onRefreshInstalled();
         } else {
@@ -813,6 +815,8 @@ void AppManagerWidget::uninstallEpocApp(RFSV *fs, const QString &appFolder,
         m_statusLabel->setText(tr("Removal of %1 canceled.").arg(appName));
     } else if (removed) {
         m_statusLabel->setText(tr("Removed %1.").arg(appName));
+        QMessageBox::information(this, tr("Application Removed"),
+            tr("%1 was removed from the device.").arg(appName));
         m_needsRefresh = true;
         onRefreshInstalled();
     } else {
