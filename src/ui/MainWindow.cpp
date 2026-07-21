@@ -213,9 +213,10 @@ void MainWindow::setupActions()
     auto *helpMenu = menuBar()->addMenu(tr("&Help"));
     m_actAbout = helpMenu->addAction(tr("&About PsiConnect"), this, [this]() {
         QMessageBox::about(this, tr("About PsiConnect"),
-            tr("<b>PsiConnect 0.1</b><br>"
+            tr("<b>PsiConnect 0.5.0</b><br>"
                "Qt GUI frontend for the plptools Psion PDA connectivity library.<br><br>"
-               "Supports SIBO (Series 3) and EPOC (Series 5) devices."));
+               "Files, organizer sync, backup, app install, and Internet access for "
+               "SIBO (Series 3) and EPOC (Series 5) devices."));
     });
 }
 

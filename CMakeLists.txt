@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(PsiConnect
-    VERSION 0.1.0
+    VERSION 0.5.0
     DESCRIPTION "Qt GUI frontend for plptools - Psion PDA connectivity"
     LANGUAGES CXX
 )

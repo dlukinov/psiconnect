@@ -57,7 +57,7 @@ int main(int argc, char *argv[])
 
     app.setApplicationName(QStringLiteral("PsiConnect"));
     app.setApplicationDisplayName(QStringLiteral("PsiConnect"));
-    app.setApplicationVersion(QStringLiteral("0.1.0"));
+    app.setApplicationVersion(QStringLiteral("0.5.0"));
     app.setOrganizationName(QStringLiteral("PsiConnect"));
     app.setOrganizationDomain(QStringLiteral("psiconnect.local"));
     app.setWindowIcon(QIcon(QStringLiteral(":/icons/psiconnect.svg")));

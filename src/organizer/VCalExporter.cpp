@@ -1,6 +1,7 @@
 #include "VCalExporter.h"
 #include "OrganizerEntry.h"
 
+#include <QCoreApplication>
 #include <QFile>
 #include <QTextStream>
 #include <QDateTime>
@@ -166,7 +167,8 @@ bool VCalExporter::exportToIcs(const QList<OrganizerEntry*> &entries,
     out.setCodec("UTF-8");
     out << "BEGIN:VCALENDAR\r\n";
     out << "VERSION:2.0\r\n";
-    out << "PRODID:-//PsiConnect//PsiConnect 0.1//EN\r\n";
+    out << QStringLiteral("PRODID:-//PsiConnect//PsiConnect %1//EN\r\n")
+               .arg(QCoreApplication::applicationVersion());
 
     for (const auto *entry : entries) {
         if (!entry) continue;
