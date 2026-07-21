@@ -32,4 +32,59 @@ void        addRecentUploadPath(const QString &path);
 /** Forget all recent upload paths. */
 void        clearRecentUploadPaths();
 
+// ── Internet Sharing ──────────────────────────────────────────────────────
+// Settings for the "Share Internet with device" feature, which runs pppd on
+// the serial port and NATs the Psion's traffic out through the host's uplink.
+// Privileged steps go through `sudo`; the tty/pppd themselves may not need root
+// if the user is in dialout/dip. Empty auto-detect values are resolved at run
+// time (uplink from the default route, DNS from /etc/resolv.conf).
+
+/** `sudo` executable used to run privileged share steps (name via PATH or path). */
+QString sudoExecutable();
+void    setSudoExecutable(const QString &exe);
+
+/** `pppd` executable to run on the serial port (name via PATH or absolute path). */
+QString pppdExecutable();
+void    setPppdExecutable(const QString &exe);
+
+/** askpass helper for sudo's GUI password prompt. Empty = auto-detect a system one. */
+QString sudoAskpass();
+void    setSudoAskpass(const QString &path);
+
+/** Local (host) PPP address. Defaults to 10.0.0.1. */
+QString shareLocalIp();
+void    setShareLocalIp(const QString &ip);
+
+/** Peer (Psion) PPP address. Defaults to 10.0.0.2. */
+QString sharePeerIp();
+void    setSharePeerIp(const QString &ip);
+
+/** DNS server advertised to the device. Empty = auto (first resolv.conf entry). */
+QString shareDns();
+void    setShareDns(const QString &ip);
+
+/** Host uplink interface to NAT out of. Empty = auto (default-route interface). */
+QString shareUplink();
+void    setShareUplink(const QString &iface);
+
+// ── Web proxy ──────────────────────────────────────────────────────────────
+// The in-app transcoding proxy that lets a vintage device reach modern HTTPS
+// sites (the desktop terminates TLS). Unprivileged — just binds a TCP port.
+
+/** TCP port the web proxy listens on. Default 8080. */
+int  proxyPort();
+void setProxyPort(int port);
+
+/** Auto-start the web proxy when Internet sharing goes active. Default true. */
+bool proxyAutoStart();
+void setProxyAutoStart(bool on);
+
+/**
+ * Charset to transcode text pages into for the device (vintage browsers render
+ * 8-bit code pages far better than multi-byte UTF-8). Default "windows-1251"
+ * (Cyrillic + ASCII). Empty = pass content through unchanged.
+ */
+QString proxyCharset();
+void    setProxyCharset(const QString &charset);
+
 } // namespace AppSettings

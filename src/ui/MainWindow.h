@@ -5,6 +5,8 @@
 
 class ProfileManager;
 class ConnectionManager;
+class InternetShareManager;
+class TranscodingProxy;
 class DeviceDetector;
 class AppLibrary;
 class PdaProfile;
@@ -14,6 +16,7 @@ class OrganizerWidget;
 class AppManagerWidget;
 class AppStoreWidget;
 class LogsWidget;
+class InternetShareWidget;
 class ProfileDialog;
 
 QT_BEGIN_NAMESPACE
@@ -63,11 +66,15 @@ private:
     void updateNcpdIndicator();
     /** Enable/disable the Organizer tab for the given profile (disabled on EPOC). */
     void updateOrganizerAvailability(PdaProfile *profile);
+    /** Enable/disable the Internet tab (available only while sharing / has leftovers). */
+    void updateInternetAvailability(bool available);
     void connectBackend();
 
     // Backend
     ProfileManager    *m_profileManager;
     ConnectionManager *m_connectionManager;
+    InternetShareManager *m_shareManager;
+    TranscodingProxy  *m_proxy;
     DeviceDetector    *m_deviceDetector;
     AppLibrary        *m_appLibrary;
 
@@ -82,6 +89,7 @@ private:
     AppManagerWidget *m_appManagerWidget;
     AppStoreWidget   *m_appStoreWidget;
     LogsWidget       *m_logsWidget;
+    InternetShareWidget *m_shareWidget;
 
     QLabel  *m_statusLabel;
     QLabel  *m_ncpdLabel;

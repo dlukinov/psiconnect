@@ -7,9 +7,12 @@
 #include "AppManagerWidget.h"
 #include "AppStoreWidget.h"
 #include "LogsWidget.h"
+#include "InternetShareWidget.h"
 
 #include "core/ProfileManager.h"
 #include "core/ConnectionManager.h"
+#include "core/InternetShareManager.h"
+#include "core/TranscodingProxy.h"
 #include "core/DeviceDetector.h"
 #include "core/AppLibrary.h"
 #include "core/AppSettings.h"
@@ -36,6 +39,8 @@ MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
     , m_profileManager(new ProfileManager(this))
     , m_connectionManager(new ConnectionManager(this))
+    , m_shareManager(new InternetShareManager(m_connectionManager, this))
+    , m_proxy(new TranscodingProxy(this))
     , m_deviceDetector(new DeviceDetector(this))
     , m_appLibrary(new AppLibrary(this))
 {
@@ -54,6 +59,8 @@ MainWindow::MainWindow(QWidget *parent)
 
     // Reflect the initially-selected profile's platform (Organizer off on EPOC).
     updateOrganizerAvailability(m_dashboardWidget->selectedProfile());
+    updateInternetAvailability(m_shareManager->isActive() || m_shareManager->hasLeftovers());
+    m_shareWidget->setProfile(m_dashboardWidget->selectedProfile());
 
     m_deviceDetector->start();
 }
@@ -62,6 +69,7 @@ MainWindow::~MainWindow() = default;
 
 void MainWindow::forceDisconnect()
 {
+    m_shareManager->shutdownCleanup();
     m_connectionManager->disconnectDevice();
 }
 
@@ -93,6 +101,7 @@ void MainWindow::setupUi()
     struct SidebarPage { QString label; QString icon; };
     const QList<SidebarPage> pages {
         { tr("Dashboard"),    QStringLiteral(":/icons/dashboard.svg") },
+        { tr("Internet"),     QStringLiteral(":/icons/internet.svg")  },
         { tr("File Manager"), QStringLiteral(":/icons/files.svg")     },
         { tr("Organizer"),    QStringLiteral(":/icons/organizer.svg") },
         { tr("App Manager"),  QStringLiteral(":/icons/apps.svg")      },
@@ -108,15 +117,18 @@ void MainWindow::setupUi()
     m_stack = new QStackedWidget(m_centralWidget);
 
     m_dashboardWidget   = new DashboardWidget(m_profileManager,
-                                               m_connectionManager, m_stack);
+                                               m_connectionManager, m_shareManager, m_stack);
     m_fileManagerWidget = new FileManagerWidget(m_connectionManager, m_stack);
     m_organizerWidget   = new OrganizerWidget(m_connectionManager, m_stack);
     m_appManagerWidget  = new AppManagerWidget(m_connectionManager, m_stack);
     m_appStoreWidget    = new AppStoreWidget(m_appLibrary,
                                              m_connectionManager, m_stack);
     m_logsWidget        = new LogsWidget(m_stack);
+    m_shareWidget       = new InternetShareWidget(m_connectionManager,
+                                                  m_shareManager, m_proxy, m_stack);
 
     m_stack->addWidget(m_dashboardWidget);
+    m_stack->addWidget(m_shareWidget);
     m_stack->addWidget(m_fileManagerWidget);
     m_stack->addWidget(m_organizerWidget);
     m_stack->addWidget(m_appManagerWidget);
@@ -142,6 +154,7 @@ void MainWindow::setupUi()
     // organizer data offline.
     connect(m_dashboardWidget, &DashboardWidget::profileSelected, this,
             [this](PdaProfile *p) {
+                m_shareWidget->setProfile(p);
                 if (!m_connectionManager->isConnected()) {
                     updateOrganizerAvailability(p);
                     m_organizerWidget->showProfile(p);
@@ -264,7 +277,7 @@ void MainWindow::updateOrganizerAvailability(PdaProfile *profile)
     // Organizer sync/browse only supports SIBO (Series 3). Disable the tab for
     // EPOC (Series 5/5mx) devices so users aren't offered a feature that can't
     // read their data. Row index matches the "Organizer" entry in setupUi().
-    constexpr int kOrganizerPage = 2;
+    constexpr int kOrganizerPage = 3;
     QListWidgetItem *item = m_sidebar->item(kOrganizerPage);
     if (!item) return;
 
@@ -284,6 +297,26 @@ void MainWindow::updateOrganizerAvailability(PdaProfile *profile)
         m_sidebar->setCurrentRow(0);
 }
 
+void MainWindow::updateInternetAvailability(bool available)
+{
+    // The Internet page is only useful while a share is running (or there are
+    // leftovers to clean up); it's started/stopped from the Dashboard.
+    constexpr int kInternetPage = 1;
+    QListWidgetItem *item = m_sidebar->item(kInternetPage);
+    if (!item) return;
+
+    Qt::ItemFlags f = item->flags();
+    if (available) f |=  (Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    else           f &= ~(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    item->setFlags(f);
+    item->setToolTip(available
+        ? QString()
+        : tr("Start Internet sharing from the Dashboard to open this page."));
+
+    if (!available && m_stack->currentIndex() == kInternetPage)
+        m_sidebar->setCurrentRow(0);
+}
+
 void MainWindow::connectBackend()
 {
     connect(m_deviceDetector, &DeviceDetector::deviceArrived,
@@ -299,11 +332,27 @@ void MainWindow::connectBackend()
             this, [this](const QString &msg) {
         statusBar()->showMessage(tr("Error: %1").arg(msg), 5000);
     });
+
+    // The Internet page is available only while a share is running (or starting).
+    connect(m_shareManager, &InternetShareManager::shareStarting, this,
+            [this]() { updateInternetAvailability(true); });
+    connect(m_shareManager, &InternetShareManager::shareActive, this,
+            [this]() { updateInternetAvailability(true); });
+    connect(m_shareManager, &InternetShareManager::shareStopped, this,
+            [this]() { updateInternetAvailability(m_shareManager->hasLeftovers()); });
+    connect(m_shareManager, &InternetShareManager::errorOccurred, this,
+            [this](const QString &msg) {
+        statusBar()->showMessage(tr("Internet sharing: %1").arg(msg), 6000);
+    });
 }
 
 void MainWindow::onDeviceArrived(const QString &port)
 {
     statusBar()->showMessage(tr("Psion device detected on %1").arg(port), 4000);
+    // Don't auto-connect ncpd while an Internet share owns the serial port — pppd
+    // is using it, and starting ncpd would collide.
+    if (m_shareManager->isActive())
+        return;
     // Check if we have a profile with this port; auto-connect if so
     const auto profiles = m_profileManager->profiles();
     for (auto *p : profiles) {
@@ -325,6 +374,7 @@ void MainWindow::onDeviceConnected(PdaProfile *profile)
     m_fileManagerWidget->onDeviceConnected();
     m_organizerWidget->onDeviceConnected();
     m_appManagerWidget->onDeviceConnected();
+    m_shareWidget->onDeviceConnected(profile);
 }
 
 void MainWindow::onDeviceDisconnected()
@@ -338,6 +388,7 @@ void MainWindow::onDeviceDisconnected()
     m_fileManagerWidget->onDeviceDisconnected();
     m_organizerWidget->onDeviceDisconnected();
     m_appManagerWidget->onDeviceDisconnected();
+    m_shareWidget->onDeviceDisconnected();
 }
 
 void MainWindow::onConnectRequested(PdaProfile *profile, const QString &port)
@@ -418,7 +469,7 @@ void MainWindow::onSidebarSelectionChanged(int row)
     // Load the App Manager's installed-apps list lazily, the first time its page
     // is opened — the device scan is slow, so keeping it off the connect path
     // stops connecting from hanging.
-    constexpr int kAppManagerPage = 3;
+    constexpr int kAppManagerPage = 4;
     if (row == kAppManagerPage)
         m_appManagerWidget->refreshIfNeeded();
 }

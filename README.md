@@ -22,6 +22,7 @@ PsiConnect is a modern Linux replacement for the old PsiWin application: connect
 | SIBO (Series 3) support | ✅ |
 | EPOC (Series 5 / Revo / netBook) support | ✅ |
 | Auto-detect Psion on serial port | ✅ |
+| Share the desktop's Internet with the device (PPP + NAT over the cable) | ✅ |
 
 ## Organizer
 
@@ -116,11 +117,77 @@ Psion PDA ──serial──► ncpd daemon ──TCP (127.0.0.1:7501)──► 
 - PsiConnect starts ncpd automatically when connecting a profile, then communicates with it via TCP using the RFSV (remote file system) and RPCS (remote process/system) protocol factories from libplp.
 - On SIBO devices that lack the RPCS server, PsiConnect uploads an embedded copy so process/open-file queries work.
 
+## Internet Sharing
+
+The **Internet** page gives the connected Psion access to the desktop's Internet
+connection. Device IP traffic can't ride the plptools stack (NCP has no IP
+channel), so instead the Psion runs its own PPP stack over the serial cable into a
+`pppd` peer on this machine, whose traffic is NAT'd out through the host's uplink.
+
+```
+Psion ──PPP over serial──► pppd ──MASQUERADE──► your uplink (wlan0/ethX) ──► Internet
+```
+
+Because the cable can only do one thing at a time, Internet sharing is **mutually
+exclusive** with the file/organizer link: starting a share disconnects `ncpd` to
+free the port. Click **Start Sharing**, then set up a dial-up/Internet connection
+on the device that uses the *cable* (the page shows step-by-step, per platform):
+
+- **EPOC** (Series 5/5mx/Revo/7/netBook) has a built-in TCP/IP + PPP stack.
+- **SIBO** (Series 3 family) needs on-device software such as **PsiMail Internet**
+  or **PsiStack** (there is no built-in stack), and typically 19200 baud.
+
+**How the privileged bits work.** Enabling IP forwarding and adding the `iptables`
+NAT rules needs root; `pppd` and the serial port do not (if you're in the
+`dialout`/`dip` groups). PsiConnect authorizes **once** per session via `sudo` and
+a standard graphical password prompt (askpass), keeps the credential warm, and
+runs each step as a normal `sudo` call to standard tools. Every firewall rule it
+adds is tagged with an `iptables` comment (`psiconnect-share`) so it can be removed
+exactly; the applied changes are also recorded to a small state file, so if
+PsiConnect is killed mid-share the **Internet** page offers to clean up the
+leftovers on the next launch.
+
+**Expectations.** At serial speeds (≤115200 baud) and with the device's vintage
+browser/TLS support, realistic use is email, plain/legacy HTTP, NNTP and
+telnet/ssh — modern HTTPS is out of reach for the device's own TLS stack. To bridge
+that, use the built-in **web proxy** (below).
+
+### Web proxy (reach modern HTTPS)
+
+The Internet page also runs an in-process **transcoding web proxy**. The device's
+~1999 TLS/cert stack can't handshake with modern HTTPS sites — but the *desktop* can.
+Point the device browser at the proxy and PsiConnect fetches each page, doing the
+modern TLS on the PC, then returns it as plain HTTP/1.0 the device can read.
+
+```
+Opera on Psion ──HTTP/1.0──► PsiConnect proxy ──TLS 1.2/1.3 (OpenSSL)──► the site
+```
+
+- No root and no extra dependency — it just binds a TCP port (default **8080**) and
+  reuses Qt Network + OpenSSL, which the app already links.
+- On the device, set **only the browser's HTTP proxy** to `10.0.0.1:<port>` (the host
+  end of the PPP link) and leave the HTTPS proxy blank; browse with `http://`
+  addresses. The device never does TLS — the proxy upgrades each request to real
+  HTTPS on the PC and follows `http→https` redirects, and rewrites `https://` links
+  back to `http://` so navigation keeps flowing through the proxy. (Vintage browsers
+  tunnel their HTTPS-proxy slot with `CONNECT`, which can't be transcoded; the
+  HTTP-only setup avoids that entirely.)
+- It can start automatically when a share goes active (Settings → Web proxy).
+- **Charset:** text pages are transcoded to an 8-bit charset the vintage browser can
+  render (default **windows-1251** for Cyrillic; configurable in Settings → Web proxy,
+  blank to disable) — modern UTF-8 otherwise drops non-Latin text on the device.
+- Further transcoding (image downscaling) can be layered on; heavily script-driven
+  modern sites still won't render fully — nothing can fix that at a proxy — but a great
+  deal of the plain web becomes reachable.
+
 ## Requirements
 
 ### Runtime
 - `plptools` package (provides `ncpd`, `sisinstall`, `libplp.so`)
 - Qt 5 runtime libraries, including the SQLite driver (`libqt5sql5-sqlite`)
+- For Internet sharing: `ppp` (provides `pppd`), `sudo`, and a graphical askpass
+  helper (e.g. `ssh-askpass` / `ksshaskpass`). Add yourself to the `dialout`/`dip`
+  groups. The askpass path can also be set in Settings → Internet Sharing.
 
 ### Build
 ```

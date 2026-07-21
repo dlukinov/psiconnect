@@ -14,6 +14,8 @@ set(SOURCES
     core/BackupManager.cpp
     core/LogBridge.cpp
     core/OpenFileGuard.cpp
+    core/InternetShareManager.cpp
+    core/TranscodingProxy.cpp
 
     # Organizer
     organizer/OrganizerEntry.cpp
@@ -47,6 +49,7 @@ set(SOURCES
     ui/BackupSelectionDialog.cpp
     ui/BackupTransferDialog.cpp
     ui/LogsWidget.cpp
+    ui/InternetShareWidget.cpp
     ui/OrganizerWidget.cpp
     ui/AppManagerWidget.cpp
     ui/AppStoreWidget.cpp
@@ -68,6 +71,8 @@ set(HEADERS
     core/BackupManager.h
     core/LogBridge.h
     core/OpenFileGuard.h
+    core/InternetShareManager.h
+    core/TranscodingProxy.h
 
     organizer/OrganizerEntry.h
     organizer/SiboParser.h
@@ -101,6 +106,7 @@ set(HEADERS
     ui/BackupSelectionDialog.h
     ui/BackupTransferDialog.h
     ui/LogsWidget.h
+    ui/InternetShareWidget.h
 )
 
 add_executable(psiconnect ${SOURCES} ${HEADERS})

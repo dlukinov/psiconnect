@@ -6,6 +6,7 @@ QT_BEGIN_NAMESPACE
 class QSpinBox;
 class QLineEdit;
 class QLabel;
+class QCheckBox;
 QT_END_NAMESPACE
 
 /**
@@ -31,4 +32,18 @@ private:
     QSpinBox  *m_portSpin;
     QLineEdit *m_exeEdit;
     QLabel    *m_portStatus;
+
+    // Internet Sharing
+    QLineEdit *m_sudoEdit;
+    QLineEdit *m_pppdEdit;
+    QLineEdit *m_askpassEdit;
+    QLineEdit *m_localIpEdit;
+    QLineEdit *m_peerIpEdit;
+    QLineEdit *m_dnsEdit;
+    QLineEdit *m_uplinkEdit;
+
+    // Web proxy
+    QSpinBox  *m_proxyPortSpin;
+    QCheckBox *m_proxyAutoStart;
+    QLineEdit *m_proxyCharsetEdit;
 };

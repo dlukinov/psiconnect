@@ -6,6 +6,7 @@
     <file alias="apps.svg">icons/apps.svg</file>
     <file alias="store.svg">icons/store.svg</file>
     <file alias="logs.svg">icons/logs.svg</file>
+    <file alias="internet.svg">icons/internet.svg</file>
     <file alias="psiconnect.svg">icons/psiconnect.svg</file>
 </qresource>
 <qresource prefix="/server">

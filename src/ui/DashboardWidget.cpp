@@ -2,6 +2,7 @@
 #include "core/PdaProfile.h"
 #include "core/ProfileManager.h"
 #include "core/ConnectionManager.h"
+#include "core/InternetShareManager.h"
 #include "core/PlpConnection.h"
 #include "core/BackupManager.h"
 #include "core/OpenFileGuard.h"
@@ -79,18 +80,38 @@ QStringList enumerateBackupRemoteFiles(RFSV *fs, const QStringList &drives)
 
 }
 
+// Give a toggle button its "established" look: a green fill + checkmark when the
+// connection/share is up, plain otherwise. The label is always the next action.
+static void setToggleState(QPushButton *b, bool established, const QString &text)
+{
+    b->setText(established ? QStringLiteral("✓  ") + text : text);
+    b->setStyleSheet(established
+        ? QStringLiteral("QPushButton{background:#27ae60;color:white;font-weight:bold;}")
+        : QString());
+}
+
 DashboardWidget::DashboardWidget(ProfileManager *pm,
                                   ConnectionManager *cm,
+                                  InternetShareManager *sm,
                                   QWidget *parent)
     : QWidget(parent)
     , m_profileManager(pm)
     , m_connectionManager(cm)
+    , m_shareManager(sm)
     , m_infoWatcher(new QFutureWatcher<DeviceInfoWidget::DeviceData>(this))
 {
     setupUi();
     refreshProfiles();
     connect(m_infoWatcher, &QFutureWatcher<DeviceInfoWidget::DeviceData>::finished,
             this, &DashboardWidget::onDeviceInfoReady);
+
+    // Reflect Internet-share state on the Share button.
+    connect(m_shareManager, &InternetShareManager::shareStarting, this,
+            [this]() { m_shareOnline = false; updateButtons(); });
+    connect(m_shareManager, &InternetShareManager::shareActive, this,
+            [this]() { m_shareOnline = true;  updateButtons(); });
+    connect(m_shareManager, &InternetShareManager::shareStopped, this,
+            [this]() { m_shareOnline = false; updateButtons(); });
 
     // Refresh the detail panel live when the shown profile changes (e.g. its
     // last-synced timestamp is updated after a sync).
@@ -136,8 +157,8 @@ void DashboardWidget::setupUi()
     detailForm->addWidget(m_deviceInfoLabel);
 
     auto *btnRow = new QHBoxLayout;
-    m_connectBtn    = new QPushButton(tr("Connect"),    detailPanel);
-    m_disconnectBtn = new QPushButton(tr("Disconnect"), detailPanel);
+    m_connectBtn    = new QPushButton(tr("Connect"),        detailPanel);
+    m_shareBtn      = new QPushButton(tr("Share Internet"), detailPanel);
     m_refreshInfoBtn = new QPushButton(tr("Refresh Info"), detailPanel);
     m_backupSettingsBtn = new QPushButton(tr("Backup Settings"), detailPanel);
     m_backupBtn     = new QPushButton(tr("Backup"), detailPanel);
@@ -145,7 +166,7 @@ void DashboardWidget::setupUi()
     m_editBtn       = new QPushButton(tr("Edit…"),      detailPanel);
     m_deleteBtn     = new QPushButton(tr("Delete"),     detailPanel);
 
-    m_disconnectBtn->setEnabled(false);
+    m_shareBtn->setEnabled(false);
     m_refreshInfoBtn->setEnabled(false);
     m_backupSettingsBtn->setEnabled(false);
     m_backupBtn->setEnabled(false);
@@ -155,7 +176,7 @@ void DashboardWidget::setupUi()
     m_deleteBtn->setEnabled(false);
 
     btnRow->addWidget(m_connectBtn);
-    btnRow->addWidget(m_disconnectBtn);
+    btnRow->addWidget(m_shareBtn);
     btnRow->addWidget(m_refreshInfoBtn);
     btnRow->addWidget(m_backupSettingsBtn);
     btnRow->addWidget(m_backupBtn);
@@ -182,7 +203,7 @@ void DashboardWidget::setupUi()
     connect(m_profileList, &QListWidget::currentRowChanged,
             this, &DashboardWidget::onProfileSelectionChanged);
     connect(m_connectBtn,    &QPushButton::clicked, this, &DashboardWidget::onConnectClicked);
-    connect(m_disconnectBtn, &QPushButton::clicked, this, &DashboardWidget::disconnectRequested);
+    connect(m_shareBtn,      &QPushButton::clicked, this, &DashboardWidget::onShareClicked);
     connect(m_refreshInfoBtn, &QPushButton::clicked, this, &DashboardWidget::onRefreshDeviceInfoClicked);
     connect(m_backupSettingsBtn, &QPushButton::clicked, this, &DashboardWidget::onBackupSettingsClicked);
     connect(m_backupBtn,     &QPushButton::clicked, this, &DashboardWidget::onBackupClicked);
@@ -213,9 +234,9 @@ void DashboardWidget::onProfileSelectionChanged()
     emit profileSelected(p);
     if (!p) {
         m_deviceInfoLabel->setText(tr("Select a profile to see details."));
-        m_connectBtn->setEnabled(false);
         m_editBtn->setEnabled(false);
         m_deleteBtn->setEnabled(false);
+        updateButtons();
         return;
     }
 
@@ -238,19 +259,65 @@ void DashboardWidget::onProfileSelectionChanged()
              p->lastSynced().isValid()
                  ? p->lastSynced().toString(QLocale().dateTimeFormat()) : tr("Never")));
 
-    m_connectBtn->setEnabled(!m_connectionManager->isConnected());
     m_editBtn->setEnabled(true);
     m_deleteBtn->setEnabled(true);
+    updateButtons();
 }
 
 void DashboardWidget::onConnectClicked()
 {
+    if (m_connectionManager->isConnected()) {   // button acts as Disconnect
+        emit disconnectRequested();
+        return;
+    }
     PdaProfile *p = selectedProfile();
     if (!p) return;
     const QString port = p->lastPort().isEmpty()
                          ? QStringLiteral("/dev/ttyS0")
                          : p->lastPort();
     emit connectRequested(p, port);
+}
+
+void DashboardWidget::onShareClicked()
+{
+    if (m_shareManager->isActive()) {            // button acts as Stop Internet
+        m_shareManager->stopShare();
+        return;
+    }
+    PdaProfile *p = selectedProfile();
+    if (!p) {
+        QMessageBox::information(this, tr("Share Internet"),
+                                 tr("Select a PDA profile first."));
+        return;
+    }
+    // Sharing needs the serial port; drop an active file link first.
+    if (m_connectionManager->isConnected() || m_connectionManager->isOwnNcpdRunning()) {
+        const auto ret = QMessageBox::question(this, tr("Disconnect file link?"),
+            tr("Internet sharing needs the serial port, so the current "
+               "file/organizer link will be disconnected.\n\nContinue?"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        if (ret != QMessageBox::Yes) return;
+    }
+    m_shareManager->startShare(p);
+}
+
+void DashboardWidget::updateButtons()
+{
+    const bool connected = m_connectionManager->isConnected();
+    const bool sharing   = m_shareManager && m_shareManager->isActive();
+    PdaProfile *p = selectedProfile();
+
+    m_connectBtn->setEnabled(connected || p != nullptr);
+    setToggleState(m_connectBtn, connected, connected ? tr("Disconnect") : tr("Connect"));
+
+    m_shareBtn->setEnabled(sharing || p != nullptr);
+    setToggleState(m_shareBtn, m_shareOnline,
+                   sharing ? tr("Stop Internet") : tr("Share Internet"));
+
+    m_refreshInfoBtn->setEnabled(connected);
+    m_backupSettingsBtn->setEnabled(connected);
+    m_backupBtn->setEnabled(connected);
+    m_restoreBtn->setEnabled(connected);
 }
 
 void DashboardWidget::onEditClicked()
@@ -274,12 +341,7 @@ void DashboardWidget::onDeviceConnected(PdaProfile *profile)
 {
     m_statusLabel->setText(tr("<span style='color:#27ae60'>&#9679; Connected: <b>%1</b></span>")
                            .arg(profile->name()));
-    m_connectBtn->setEnabled(false);
-    m_disconnectBtn->setEnabled(true);
-    m_refreshInfoBtn->setEnabled(true);
-    m_backupSettingsBtn->setEnabled(true);
-    m_backupBtn->setEnabled(true);
-    m_restoreBtn->setEnabled(true);
+    updateButtons();
     m_infoRetryCount = 0;
     // Delay first fetch slightly to avoid racing late-initializing handles.
     QTimer::singleShot(400, this, &DashboardWidget::fetchDeviceInfo);
@@ -289,12 +351,7 @@ void DashboardWidget::onDeviceDisconnected()
 {
     m_deviceInfoWidget->clear();
     m_statusLabel->setText(tr("<span style='color:gray'>&#9679; Not connected</span>"));
-    m_connectBtn->setEnabled(selectedProfile() != nullptr);
-    m_disconnectBtn->setEnabled(false);
-    m_refreshInfoBtn->setEnabled(false);
-    m_backupSettingsBtn->setEnabled(false);
-    m_backupBtn->setEnabled(false);
-    m_restoreBtn->setEnabled(false);
+    updateButtons();
     m_infoRetryCount = 0;
 }
 

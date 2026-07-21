@@ -6,6 +6,7 @@
 
 class ProfileManager;
 class ConnectionManager;
+class InternetShareManager;
 class PdaProfile;
 
 QT_BEGIN_NAMESPACE
@@ -28,6 +29,7 @@ class DashboardWidget : public QWidget
 public:
     explicit DashboardWidget(ProfileManager *profileManager,
                               ConnectionManager *connectionManager,
+                              InternetShareManager *shareManager,
                               QWidget *parent = nullptr);
 
     void refreshProfiles();
@@ -48,6 +50,7 @@ signals:
 private slots:
     void onProfileSelectionChanged();
     void onConnectClicked();
+    void onShareClicked();
     void onRefreshDeviceInfoClicked();
     void onBackupSettingsClicked();
     void onEditClicked();
@@ -59,15 +62,18 @@ private slots:
 private:
     void setupUi();
     void fetchDeviceInfo();
+    void updateButtons();   // reflect connection + share state on the toggle buttons
 
     ProfileManager    *m_profileManager;
     ConnectionManager *m_connectionManager;
+    InternetShareManager *m_shareManager;
+    bool m_shareOnline{false};   // device has actually dialed in (green-check state)
 
     QListWidget *m_profileList;
     QLabel      *m_statusLabel;
     QLabel      *m_deviceInfoLabel;
-    QPushButton *m_connectBtn;
-    QPushButton *m_disconnectBtn;
+    QPushButton *m_connectBtn;    // Connect ↔ Disconnect toggle
+    QPushButton *m_shareBtn;      // Share Internet ↔ Stop Internet toggle
     QPushButton *m_refreshInfoBtn;
     QPushButton *m_backupSettingsBtn;
     QPushButton *m_backupBtn;

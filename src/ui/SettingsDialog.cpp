@@ -3,6 +3,7 @@
 #include "core/AppSettings.h"
 #include "core/ConnectionManager.h"
 
+#include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QGroupBox>
@@ -49,6 +50,71 @@ SettingsDialog::SettingsDialog(QWidget *parent)
 
     mainLayout->addWidget(ncpdGroup);
 
+    // ── Internet Sharing group ──────────────────────────────────────────────
+    auto *shareGroup = new QGroupBox(tr("Internet Sharing"), this);
+    auto *shareForm = new QFormLayout(shareGroup);
+
+    m_sudoEdit = new QLineEdit(shareGroup);
+    m_sudoEdit->setText(AppSettings::sudoExecutable());
+    m_sudoEdit->setPlaceholderText(QStringLiteral("sudo"));
+    shareForm->addRow(tr("sudo:"), m_sudoEdit);
+
+    m_pppdEdit = new QLineEdit(shareGroup);
+    m_pppdEdit->setText(AppSettings::pppdExecutable());
+    m_pppdEdit->setPlaceholderText(QStringLiteral("pppd"));
+    shareForm->addRow(tr("pppd:"), m_pppdEdit);
+
+    m_askpassEdit = new QLineEdit(shareGroup);
+    m_askpassEdit->setText(AppSettings::sudoAskpass());
+    m_askpassEdit->setPlaceholderText(tr("(optional; blank = PsiConnect's own password dialog)"));
+    shareForm->addRow(tr("Askpass:"), m_askpassEdit);
+
+    m_localIpEdit = new QLineEdit(shareGroup);
+    m_localIpEdit->setText(AppSettings::shareLocalIp());
+    m_localIpEdit->setPlaceholderText(QStringLiteral("10.0.0.1"));
+    shareForm->addRow(tr("Host address:"), m_localIpEdit);
+
+    m_peerIpEdit = new QLineEdit(shareGroup);
+    m_peerIpEdit->setText(AppSettings::sharePeerIp());
+    m_peerIpEdit->setPlaceholderText(QStringLiteral("10.0.0.2"));
+    shareForm->addRow(tr("Device address:"), m_peerIpEdit);
+
+    m_dnsEdit = new QLineEdit(shareGroup);
+    m_dnsEdit->setText(AppSettings::shareDns());
+    m_dnsEdit->setPlaceholderText(tr("(auto from /etc/resolv.conf)"));
+    shareForm->addRow(tr("DNS:"), m_dnsEdit);
+
+    m_uplinkEdit = new QLineEdit(shareGroup);
+    m_uplinkEdit->setText(AppSettings::shareUplink());
+    m_uplinkEdit->setPlaceholderText(tr("(auto from default route)"));
+    shareForm->addRow(tr("Uplink interface:"), m_uplinkEdit);
+
+    mainLayout->addWidget(shareGroup);
+
+    // ── Web proxy group ─────────────────────────────────────────────────────
+    auto *proxyGroup = new QGroupBox(tr("Web proxy"), this);
+    auto *proxyForm = new QFormLayout(proxyGroup);
+
+    m_proxyPortSpin = new QSpinBox(proxyGroup);
+    m_proxyPortSpin->setRange(1, 65535);
+    m_proxyPortSpin->setValue(AppSettings::proxyPort());
+    proxyForm->addRow(tr("Listen port:"), m_proxyPortSpin);
+
+    m_proxyAutoStart = new QCheckBox(tr("Start automatically when sharing goes active"),
+                                     proxyGroup);
+    m_proxyAutoStart->setChecked(AppSettings::proxyAutoStart());
+    proxyForm->addRow(QString(), m_proxyAutoStart);
+
+    m_proxyCharsetEdit = new QLineEdit(proxyGroup);
+    m_proxyCharsetEdit->setText(AppSettings::proxyCharset());
+    m_proxyCharsetEdit->setPlaceholderText(QStringLiteral("windows-1251"));
+    m_proxyCharsetEdit->setToolTip(tr("Transcode text pages to this 8-bit charset for the "
+                                      "device (e.g. windows-1251 for Cyrillic). Blank = leave "
+                                      "pages unchanged."));
+    proxyForm->addRow(tr("Text charset:"), m_proxyCharsetEdit);
+
+    mainLayout->addWidget(proxyGroup);
+
     auto *hint = new QLabel(
         tr("<i>The default port is 7501. If the system plptools service is running its "
            "own ncpd on 7501, PsiConnect can't start its own there — pick a free port "
@@ -88,5 +154,18 @@ void SettingsDialog::accept()
 {
     AppSettings::setNcpdPort(m_portSpin->value());
     AppSettings::setNcpdExecutable(m_exeEdit->text());
+
+    AppSettings::setSudoExecutable(m_sudoEdit->text());
+    AppSettings::setPppdExecutable(m_pppdEdit->text());
+    AppSettings::setSudoAskpass(m_askpassEdit->text());
+    AppSettings::setShareLocalIp(m_localIpEdit->text());
+    AppSettings::setSharePeerIp(m_peerIpEdit->text());
+    AppSettings::setShareDns(m_dnsEdit->text());
+    AppSettings::setShareUplink(m_uplinkEdit->text());
+
+    AppSettings::setProxyPort(m_proxyPortSpin->value());
+    AppSettings::setProxyAutoStart(m_proxyAutoStart->isChecked());
+    AppSettings::setProxyCharset(m_proxyCharsetEdit->text());
+
     QDialog::accept();
 }
