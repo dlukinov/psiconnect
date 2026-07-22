@@ -1,4 +1,5 @@
 #include "BackupSelectionDialog.h"
+#include "ViewUtils.h"
 
 #include <QDialogButtonBox>
 #include <QHeaderView>
@@ -22,10 +23,7 @@ BackupSelectionDialog::BackupSelectionDialog(const QList<BackupManager::BackupEn
     m_table->setHorizontalHeaderLabels({tr("Backup"), tr("Created"), tr("Drives"), tr("Sticky")});
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_table->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    m_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    m_table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    m_table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    makeHeaderResizable(m_table->horizontalHeader(), { 260, 160, 140, 70 });
     fillTable();
     if (m_table->rowCount() > 0) m_table->selectRow(0);
     root->addWidget(m_table, 1);

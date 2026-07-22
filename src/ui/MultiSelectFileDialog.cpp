@@ -1,4 +1,5 @@
 #include "MultiSelectFileDialog.h"
+#include "ViewUtils.h"
 
 #include "core/AppSettings.h"
 
@@ -32,10 +33,13 @@ MultiSelectFileDialog::MultiSelectFileDialog(QWidget *parent)
     m_tree->setModel(m_model);
     m_tree->setRootIndex(m_model->index(m_currentPath));
     m_tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    m_tree->setColumnHidden(1, true);  // Hide size column
-    m_tree->setColumnHidden(2, true);  // Hide type column
-    m_tree->setColumnHidden(3, true);  // Hide modified date column
-    m_tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    // Show Size and Date Modified so you can tell files apart before uploading;
+    // Type stays hidden (it's verbose and adds little over the extension).
+    m_tree->setColumnHidden(2, true);
+    makeHeaderResizable(m_tree->header(), { 300, 90, 100, 160 });
+    // Let the new columns be sorted on (e.g. newest-first when hunting a file).
+    m_tree->setSortingEnabled(true);
+    m_tree->sortByColumn(0, Qt::AscendingOrder);
 
     m_locationBar = new QLineEdit(this);
     m_locationBar->setReadOnly(true);

@@ -1,4 +1,5 @@
 #include "AppManagerWidget.h"
+#include "ViewUtils.h"
 #include "SisInstaller.h"
 #include "core/ConnectionManager.h"
 #include "core/PlpConnection.h"
@@ -116,8 +117,7 @@ void AppManagerWidget::setupUi()
     // Manager's per-drive listing.
     m_appTree = new QTreeWidget(this);
     m_appTree->setHeaderLabels({ tr("Application"), tr("Size") });
-    m_appTree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    m_appTree->header()->setStretchLastSection(false);
+    makeHeaderResizable(m_appTree->header(), { 380, 100 });
     m_appTree->setRootIsDecorated(true);
 
     m_statusLabel = new QLabel(this);

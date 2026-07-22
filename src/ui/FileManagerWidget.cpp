@@ -1,4 +1,5 @@
 #include "FileManagerWidget.h"
+#include "ViewUtils.h"
 #include "core/ConnectionManager.h"
 #include "core/PlpConnection.h"
 #include "core/PdaProfile.h"
@@ -118,7 +119,7 @@ void FileManagerWidget::setupUi()
 
     m_tree = new QTreeWidget(this);
     m_tree->setHeaderLabels({ tr("Name"), tr("Size"), tr("Modified"), tr("Attributes") });
-    m_tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    makeHeaderResizable(m_tree->header(), { 320, 90, 150, 110 });
     m_tree->setRootIsDecorated(true);
     m_tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
     // Click a column header to sort; each expanded level sorts independently.

@@ -107,6 +107,7 @@ set(HEADERS
     ui/BackupTransferDialog.h
     ui/LogsWidget.h
     ui/InternetShareWidget.h
+    ui/ViewUtils.h
 )
 
 add_executable(psiconnect ${SOURCES} ${HEADERS})
