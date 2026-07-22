@@ -16,6 +16,7 @@ set(SOURCES
     core/OpenFileGuard.cpp
     core/InternetShareManager.cpp
     core/TranscodingProxy.cpp
+    core/TlsRelay.cpp
 
     # Organizer
     organizer/OrganizerEntry.cpp
@@ -73,6 +74,7 @@ set(HEADERS
     core/OpenFileGuard.h
     core/InternetShareManager.h
     core/TranscodingProxy.h
+    core/TlsRelay.h
 
     organizer/OrganizerEntry.h
     organizer/SiboParser.h

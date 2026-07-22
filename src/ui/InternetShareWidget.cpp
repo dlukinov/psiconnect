@@ -4,8 +4,10 @@
 #include "core/ConnectionManager.h"
 #include "core/InternetShareManager.h"
 #include "core/PdaProfile.h"
+#include "core/TlsRelay.h"
 #include "core/TranscodingProxy.h"
 
+#include <QCheckBox>
 #include <QDir>
 #include <QFile>
 #include <QFormLayout>
@@ -18,6 +20,8 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QSpinBox>
 #include <QTextBrowser>
 #include <QTime>
 #include <QTimer>
@@ -64,11 +68,15 @@ bool readPppStats(quint64 *rx, quint64 *tx)
 InternetShareWidget::InternetShareWidget(ConnectionManager *conn,
                                          InternetShareManager *share,
                                          TranscodingProxy *proxy,
+                                         TlsRelay *pop3Relay,
+                                         TlsRelay *smtpRelay,
                                          QWidget *parent)
     : QWidget(parent)
     , m_conn(conn)
     , m_share(share)
     , m_proxy(proxy)
+    , m_pop3(pop3Relay)
+    , m_smtp(smtpRelay)
 {
     setupUi();
 
@@ -96,10 +104,29 @@ InternetShareWidget::InternetShareWidget(ConnectionManager *conn,
             [this](const QString &l) { appendLog(l); });
     connect(m_proxy, &TranscodingProxy::errorOccurred, this,
             [this](const QString &l) { appendLog(l, true); });
-    // Auto-start the proxy when a share comes up (if enabled in settings).
+    // Mail relay signals (both directions share one status/stats panel).
+    for (TlsRelay *r : { m_pop3, m_smtp }) {
+        connect(r, &TlsRelay::started, this, &InternetShareWidget::onMailStateChanged);
+        connect(r, &TlsRelay::stopped, this, &InternetShareWidget::onMailStateChanged);
+        connect(r, &TlsRelay::statsChanged, this, &InternetShareWidget::updateMailStats);
+        connect(r, &TlsRelay::logLine, this, [this](const QString &l) { appendLog(l); });
+        connect(r, &TlsRelay::errorOccurred, this,
+                [this](const QString &l) { appendLog(l, true); });
+    }
+
+    // Auto-start the proxy and mail relay when a share comes up (if enabled).
     connect(m_share, &InternetShareManager::shareActive, this, [this]() {
         if (AppSettings::proxyAutoStart() && !m_proxy->isRunning())
             m_proxy->start(quint16(AppSettings::proxyPort()));
+        const bool haveServers = !AppSettings::mailPop3Host().isEmpty()
+                              || !AppSettings::mailSmtpHost().isEmpty();
+        if (AppSettings::mailAutoStart() && haveServers && !m_pop3->isRunning()) {
+            applyMailSettings();
+            if (!AppSettings::mailPop3Host().isEmpty())
+                m_pop3->start(quint16(AppSettings::mailLocalPop3Port()));
+            if (!AppSettings::mailSmtpHost().isEmpty())
+                m_smtp->start(quint16(AppSettings::mailLocalSmtpPort()));
+        }
     });
 
     // Live uptime + traffic counters while a share is active.
@@ -115,11 +142,24 @@ InternetShareWidget::InternetShareWidget(ConnectionManager *conn,
     updateGuide();
     if (m_proxy->isRunning()) onProxyStarted(m_proxy->port());
     else                      onProxyStopped();
+    updateMailControls();
+    updateMailStats();
 }
 
 void InternetShareWidget::setupUi()
 {
-    auto *root = new QVBoxLayout(this);
+    // The page stacks several groups (status, connection, traffic, proxy, mail,
+    // guide/log) — more than fits a small window, so make it scrollable.
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    auto *scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto *page = new QWidget(scroll);
+    scroll->setWidget(page);
+    outer->addWidget(scroll);
+
+    auto *root = new QVBoxLayout(page);
     root->setContentsMargins(16, 16, 16, 16);
     root->setSpacing(12);
 
@@ -204,6 +244,9 @@ void InternetShareWidget::setupUi()
     proxyLayout->addLayout(proxyRow);
     root->addWidget(proxyGroup);
 
+    // ── Mail relay ─────────────────────────────────────────────────────────────
+    buildMailGroup(page, root);
+
     // ── On-device guide + activity log side by side ────────────────────────────
     auto *bottomRow = new QHBoxLayout;
 
@@ -274,9 +317,11 @@ void InternetShareWidget::onShareActive(const QString &localIp, const QString &p
 
 void InternetShareWidget::onShareStopped()
 {
-    // The proxy is only reachable over the (now-gone) PPP link — stop it too.
+    // The proxy and mail relay are only reachable over the (now-gone) PPP link.
     if (m_proxy->isRunning())
         m_proxy->stop();
+    m_pop3->stop();
+    m_smtp->stop();
     m_statsTimer->stop();
     m_uptimeValue->setText(QStringLiteral("—"));
     m_txValue->setText(QStringLiteral("—"));
@@ -325,6 +370,199 @@ void InternetShareWidget::onProxyStopped()
         "<span style='color:#888888; font-size:16px;'>●</span>&nbsp;<b>%1</b>")
         .arg(tr("Stopped")));
     m_proxyBtn->setText(tr("Start Proxy"));
+}
+
+// ── Mail relay ───────────────────────────────────────────────────────────────
+
+void InternetShareWidget::buildMailGroup(QWidget *parent, QVBoxLayout *into)
+{
+    auto *group = new QGroupBox(tr("Mail relay (SMTP/POP3 over TLS)"), parent);
+    auto *layout = new QVBoxLayout(group);
+
+    auto *blurb = new QLabel(
+        tr("The device's mail client has no usable TLS, so it can't reach a modern mail "
+           "server on its own. PsiConnect does the TLS here and relays the session "
+           "through. Your account name and password are entered on the Psion and pass "
+           "straight through — PsiConnect never sees or stores them."), group);
+    blurb->setWordWrap(true);
+    blurb->setStyleSheet(QStringLiteral("color:#888;"));
+    layout->addWidget(blurb);
+
+    auto *form = new QFormLayout;
+
+    m_popHostEdit = new QLineEdit(group);
+    m_popHostEdit->setPlaceholderText(QStringLiteral("pop.example.net"));
+    m_popPortSpin = new QSpinBox(group);
+    m_popPortSpin->setRange(1, 65535);
+    m_popStartTls = new QCheckBox(tr("STARTTLS"), group);
+    m_popStartTls->setToolTip(tr("Off = implicit TLS (usually port 995).\n"
+                                 "On = connect in the clear and upgrade (usually port 110)."));
+    auto *popRow = new QHBoxLayout;
+    popRow->addWidget(m_popHostEdit, 1);
+    popRow->addWidget(new QLabel(tr("port"), group));
+    popRow->addWidget(m_popPortSpin);
+    popRow->addWidget(m_popStartTls);
+    form->addRow(tr("Incoming (POP3):"), popRow);
+
+    m_smtpHostEdit = new QLineEdit(group);
+    m_smtpHostEdit->setPlaceholderText(QStringLiteral("smtp.example.net"));
+    m_smtpPortSpin = new QSpinBox(group);
+    m_smtpPortSpin->setRange(1, 65535);
+    m_smtpStartTls = new QCheckBox(tr("STARTTLS"), group);
+    m_smtpStartTls->setToolTip(tr("Off = implicit TLS (usually port 465).\n"
+                                  "On = connect in the clear and upgrade (usually port 587)."));
+    auto *smtpRow = new QHBoxLayout;
+    smtpRow->addWidget(m_smtpHostEdit, 1);
+    smtpRow->addWidget(new QLabel(tr("port"), group));
+    smtpRow->addWidget(m_smtpPortSpin);
+    smtpRow->addWidget(m_smtpStartTls);
+    form->addRow(tr("Outgoing (SMTP):"), smtpRow);
+
+    m_localPopSpin = new QSpinBox(group);
+    m_localPopSpin->setRange(1025, 65535);   // stay above 1024 so we never need root
+    m_localSmtpSpin = new QSpinBox(group);
+    m_localSmtpSpin->setRange(1025, 65535);
+    auto *localRow = new QHBoxLayout;
+    localRow->addWidget(new QLabel(tr("POP3"), group));
+    localRow->addWidget(m_localPopSpin);
+    localRow->addSpacing(16);
+    localRow->addWidget(new QLabel(tr("SMTP"), group));
+    localRow->addWidget(m_localSmtpSpin);
+    localRow->addStretch();
+    form->addRow(tr("Listen on (for the device):"), localRow);
+    layout->addLayout(form);
+
+    auto *row = new QHBoxLayout;
+    m_mailStatus = new QLabel(group);
+    m_mailBtn = new QPushButton(group);
+    m_mailBtn->setMinimumWidth(160);
+    connect(m_mailBtn, &QPushButton::clicked, this, &InternetShareWidget::onMailToggle);
+    row->addWidget(m_mailStatus, 1);
+    row->addWidget(m_mailBtn);
+    layout->addLayout(row);
+
+    m_mailInstructions = new QLabel(group);
+    m_mailInstructions->setWordWrap(true);
+    m_mailInstructions->setTextFormat(Qt::RichText);
+    layout->addWidget(m_mailInstructions);
+
+    m_mailStats = new QLabel(group);
+    m_mailStats->setStyleSheet(QStringLiteral("color:#888;"));
+    layout->addWidget(m_mailStats);
+
+    into->addWidget(group);
+
+    // Load persisted values, then keep them saved as they're edited.
+    m_popHostEdit->setText(AppSettings::mailPop3Host());
+    m_popPortSpin->setValue(AppSettings::mailPop3Port());
+    m_popStartTls->setChecked(AppSettings::mailPop3StartTls());
+    m_smtpHostEdit->setText(AppSettings::mailSmtpHost());
+    m_smtpPortSpin->setValue(AppSettings::mailSmtpPort());
+    m_smtpStartTls->setChecked(AppSettings::mailSmtpStartTls());
+    m_localPopSpin->setValue(AppSettings::mailLocalPop3Port());
+    m_localSmtpSpin->setValue(AppSettings::mailLocalSmtpPort());
+
+    const auto persist = [this]() { saveMailSettings(); updateMailControls(); };
+    connect(m_popHostEdit,  &QLineEdit::editingFinished, this, persist);
+    connect(m_smtpHostEdit, &QLineEdit::editingFinished, this, persist);
+    connect(m_popStartTls,  &QCheckBox::toggled, this, persist);
+    connect(m_smtpStartTls, &QCheckBox::toggled, this, persist);
+    for (QSpinBox *s : { m_popPortSpin, m_smtpPortSpin, m_localPopSpin, m_localSmtpSpin })
+        connect(s, QOverload<int>::of(&QSpinBox::valueChanged), this, persist);
+}
+
+void InternetShareWidget::saveMailSettings()
+{
+    AppSettings::setMailPop3Host(m_popHostEdit->text());
+    AppSettings::setMailPop3Port(m_popPortSpin->value());
+    AppSettings::setMailPop3StartTls(m_popStartTls->isChecked());
+    AppSettings::setMailSmtpHost(m_smtpHostEdit->text());
+    AppSettings::setMailSmtpPort(m_smtpPortSpin->value());
+    AppSettings::setMailSmtpStartTls(m_smtpStartTls->isChecked());
+    AppSettings::setMailLocalPop3Port(m_localPopSpin->value());
+    AppSettings::setMailLocalSmtpPort(m_localSmtpSpin->value());
+}
+
+void InternetShareWidget::applyMailSettings()
+{
+    m_pop3->setLabel(tr("POP3"));
+    m_pop3->setUpstream(AppSettings::mailPop3Host(),
+                        quint16(AppSettings::mailPop3Port()),
+                        AppSettings::mailPop3StartTls() ? TlsRelay::TlsMode::StartTls
+                                                        : TlsRelay::TlsMode::Implicit,
+                        TlsRelay::Protocol::Pop3);
+    m_smtp->setLabel(tr("SMTP"));
+    m_smtp->setUpstream(AppSettings::mailSmtpHost(),
+                        quint16(AppSettings::mailSmtpPort()),
+                        AppSettings::mailSmtpStartTls() ? TlsRelay::TlsMode::StartTls
+                                                        : TlsRelay::TlsMode::Implicit,
+                        TlsRelay::Protocol::Smtp);
+}
+
+void InternetShareWidget::onMailToggle()
+{
+    if (m_pop3->isRunning() || m_smtp->isRunning()) {
+        m_pop3->stop();
+        m_smtp->stop();
+        return;
+    }
+
+    saveMailSettings();
+    if (AppSettings::mailPop3Host().isEmpty() && AppSettings::mailSmtpHost().isEmpty()) {
+        QMessageBox::information(this, tr("Mail relay"),
+            tr("Enter at least one mail server (incoming or outgoing) first."));
+        return;
+    }
+    applyMailSettings();
+    if (!AppSettings::mailPop3Host().isEmpty())
+        m_pop3->start(quint16(AppSettings::mailLocalPop3Port()));
+    if (!AppSettings::mailSmtpHost().isEmpty())
+        m_smtp->start(quint16(AppSettings::mailLocalSmtpPort()));
+}
+
+void InternetShareWidget::onMailStateChanged()
+{
+    updateMailControls();
+    updateMailStats();
+}
+
+void InternetShareWidget::updateMailControls()
+{
+    const bool running = m_pop3->isRunning() || m_smtp->isRunning();
+    m_mailBtn->setText(running ? tr("Stop Mail Relay") : tr("Start Mail Relay"));
+    m_mailStatus->setText(QStringLiteral(
+        "<span style='color:%1; font-size:16px;'>●</span>&nbsp;<b>%2</b>")
+        .arg(running ? QStringLiteral("#2e7d32") : QStringLiteral("#888888"),
+             running ? tr("Running") : tr("Stopped")));
+
+    if (!running) {
+        m_mailInstructions->setText(tr("<i style='color:#888'>Start the relay to see the "
+                                       "settings to enter on the Psion.</i>"));
+        return;
+    }
+
+    const QString host = m_profile ? m_share->resolveParams(m_profile).localIp
+                                   : AppSettings::shareLocalIp();
+    QStringList lines;
+    if (m_pop3->isRunning())
+        lines << tr("Incoming (POP3) server: <b>%1</b> &nbsp; port <b>%2</b>")
+                     .arg(host).arg(m_pop3->port());
+    if (m_smtp->isRunning())
+        lines << tr("Outgoing (SMTP) server: <b>%1</b> &nbsp; port <b>%2</b>")
+                     .arg(host).arg(m_smtp->port());
+    lines << tr("Security / SSL on the device: <b>None</b> — PsiConnect adds the TLS.");
+    lines << tr("Account name and password: as given by your mail provider.");
+    m_mailInstructions->setText(tr("<p>Enter these in the Psion's mail account:</p><p>%1</p>")
+                                    .arg(lines.join(QStringLiteral("<br>"))));
+}
+
+void InternetShareWidget::updateMailStats()
+{
+    const int conns = m_pop3->connectionsServed() + m_smtp->connectionsServed();
+    const quint64 toDev   = quint64(m_pop3->bytesToDevice()   + m_smtp->bytesToDevice());
+    const quint64 fromDev = quint64(m_pop3->bytesFromDevice() + m_smtp->bytesFromDevice());
+    m_mailStats->setText(tr("Sessions: %1 · To device: %2 · From device: %3")
+                             .arg(conns).arg(humanBytes(toDev), humanBytes(fromDev)));
 }
 
 // ── Rendering ────────────────────────────────────────────────────────────────

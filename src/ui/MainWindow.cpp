@@ -13,6 +13,7 @@
 #include "core/ConnectionManager.h"
 #include "core/InternetShareManager.h"
 #include "core/TranscodingProxy.h"
+#include "core/TlsRelay.h"
 #include "core/DeviceDetector.h"
 #include "core/AppLibrary.h"
 #include "core/AppSettings.h"
@@ -41,6 +42,8 @@ MainWindow::MainWindow(QWidget *parent)
     , m_connectionManager(new ConnectionManager(this))
     , m_shareManager(new InternetShareManager(m_connectionManager, this))
     , m_proxy(new TranscodingProxy(this))
+    , m_pop3Relay(new TlsRelay(this))
+    , m_smtpRelay(new TlsRelay(this))
     , m_deviceDetector(new DeviceDetector(this))
     , m_appLibrary(new AppLibrary(this))
 {
@@ -48,6 +51,9 @@ MainWindow::MainWindow(QWidget *parent)
     setWindowIcon(QIcon(QStringLiteral(":/icons/psiconnect.svg")));
     setMinimumSize(900, 600);
     resize(1100, 700);
+
+    m_pop3Relay->setLabel(tr("POP3"));
+    m_smtpRelay->setLabel(tr("SMTP"));
 
     m_profileManager->load();
     m_appLibrary->load();
@@ -69,6 +75,8 @@ MainWindow::~MainWindow() = default;
 
 void MainWindow::forceDisconnect()
 {
+    m_pop3Relay->stop();
+    m_smtpRelay->stop();
     m_shareManager->shutdownCleanup();
     m_connectionManager->disconnectDevice();
 }
@@ -125,7 +133,8 @@ void MainWindow::setupUi()
                                              m_connectionManager, m_stack);
     m_logsWidget        = new LogsWidget(m_stack);
     m_shareWidget       = new InternetShareWidget(m_connectionManager,
-                                                  m_shareManager, m_proxy, m_stack);
+                                                  m_shareManager, m_proxy,
+                                                  m_pop3Relay, m_smtpRelay, m_stack);
 
     m_stack->addWidget(m_dashboardWidget);
     m_stack->addWidget(m_shareWidget);

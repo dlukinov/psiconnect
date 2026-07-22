@@ -23,6 +23,7 @@ PsiConnect is a modern Linux replacement for the old PsiWin application: connect
 | EPOC (Series 5 / Revo / netBook) support | ✅ |
 | Auto-detect Psion on serial port | ✅ |
 | Share the desktop's Internet with the device (PPP + NAT over the cable) | ✅ |
+| Mail relay — modern TLS for the device's SMTP/POP3 client | ✅ |
 
 ## Organizer
 
@@ -179,6 +180,34 @@ Opera on Psion ──HTTP/1.0──► PsiConnect proxy ──TLS 1.2/1.3 (OpenS
 - Further transcoding (image downscaling) can be layered on; heavily script-driven
   modern sites still won't render fully — nothing can fix that at a proxy — but a great
   deal of the plain web becomes reachable.
+
+### Mail relay (SMTP/POP3 over TLS)
+
+The device's built-in mail client has the same problem as its browser: no usable
+TLS, so it can't talk to any current mail server. The Internet page runs two
+**transparent relays** that listen in plaintext on the PPP side and do the TLS
+to the real server on the PC.
+
+```
+Psion mail client ──plain POP3/SMTP──► PsiConnect relay ──TLS 1.2/1.3──► pop/smtp.example.net
+```
+
+- Configure the upstream **incoming (POP3)** and **outgoing (SMTP)** host, port and
+  TLS mode right on the Internet page. Both modes are supported: **implicit TLS**
+  (995/465) and **STARTTLS** (110/587, tick the STARTTLS box).
+- The relays listen on high ports (default **1110** POP3, **1025** SMTP), so unlike
+  PPP/NAT sharing this needs **no root**.
+- On the Psion, point the mail account at `10.0.0.1` with those port numbers and set
+  security/SSL to **off** — the plaintext hop is the local cable, the encrypted hop is
+  PsiConnect→server.
+- **Credentials never touch PsiConnect.** The relay is byte-transparent: the Psion
+  sends `USER`/`PASS` through the tunnel and the server answers. That also means
+  the account must still allow old-style password login — no tunnel can substitute
+  for an auth method the provider has disabled.
+- Server certificates are verified; a bad certificate fails the session rather than
+  being silently ignored.
+- Starts automatically with the share once the upstream hosts are set, and stops
+  with it (the relays are only reachable over the PPP link anyway).
 
 ## Requirements
 

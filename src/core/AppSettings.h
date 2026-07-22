@@ -87,4 +87,36 @@ void setProxyAutoStart(bool on);
 QString proxyCharset();
 void    setProxyCharset(const QString &charset);
 
+// ── Mail relay ─────────────────────────────────────────────────────────────
+// TLS-terminating SMTP/POP3 relay, so the device's mail client (which has no
+// usable TLS) can reach a modern mail server. Deliberately stores no account
+// credentials: the relay is transparent, so the device sends USER/PASS itself.
+// Unprivileged — the local ports are high by default.
+
+/** Upstream POP3 server to fetch mail from. */
+QString mailPop3Host();
+void    setMailPop3Host(const QString &host);
+int     mailPop3Port();            ///< default 995 (POP3S)
+void    setMailPop3Port(int port);
+bool    mailPop3StartTls();        ///< false = implicit TLS, true = STARTTLS
+void    setMailPop3StartTls(bool on);
+
+/** Upstream SMTP server to send mail through. */
+QString mailSmtpHost();
+void    setMailSmtpHost(const QString &host);
+int     mailSmtpPort();            ///< default 465 (SMTPS)
+void    setMailSmtpPort(int port);
+bool    mailSmtpStartTls();        ///< false = implicit TLS, true = STARTTLS
+void    setMailSmtpStartTls(bool on);
+
+/** Ports PsiConnect listens on for the device (kept >1024 to avoid needing root). */
+int  mailLocalPop3Port();          ///< default 1110
+void setMailLocalPop3Port(int port);
+int  mailLocalSmtpPort();          ///< default 1025
+void setMailLocalSmtpPort(int port);
+
+/** Start the mail relay automatically when Internet sharing goes active. */
+bool mailAutoStart();
+void setMailAutoStart(bool on);
+
 } // namespace AppSettings
