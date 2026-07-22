@@ -461,7 +461,9 @@ void DashboardWidget::onBackupClicked()
     const QDateTime now = QDateTime::currentDateTime();
     const QStringList remoteFiles = enumerateBackupRemoteFiles(fs, profile->backupDrives());
     QString preflightError;
-    if (!OpenFileGuard::promptAndClose(this, m_connectionManager->connection(), tr("Backup"), remoteFiles, &preflightError)) {
+    QStringList skippedFiles;   // files the user chose to leave open (and skip)
+    if (!OpenFileGuard::promptAndClose(this, m_connectionManager->connection(), tr("Backup"),
+                                       remoteFiles, &preflightError, &skippedFiles)) {
         return;
     }
     const QString backupRoot = BackupManager::backupRootPath(profile);
@@ -474,13 +476,29 @@ void DashboardWidget::onBackupClicked()
                              profile->backupDrives(),
                              profile->backupExcludePatterns(),
                              backupDir,
+                             skippedFiles,
                              this);
     dlg.exec();
 
     if (!dlg.isCancelled()) {
         BackupManager::writeMetadata(backupDir, profile->name(), now, profile->backupDrives(), false);
         BackupManager::applyRetention(profile, profile->backupLimit());
-        QMessageBox::information(this, tr("Backup"), tr("Backup completed:\n%1").arg(backupDir));
+        QString doneMsg = tr("Backup completed:\n%1").arg(backupDir);
+        if (!skippedFiles.isEmpty()) {
+            doneMsg += tr("\n\nSkipped %n file(s) that were open on the device:\n%1", "",
+                          skippedFiles.size())
+                           .arg(skippedFiles.join(QStringLiteral("\n")));
+        }
+        const QStringList failed = dlg.failedFiles();
+        if (!failed.isEmpty()) {
+            doneMsg += tr("\n\n%n file(s) could not be transferred (in use on the device?):"
+                          "\n%1", "", failed.size())
+                           .arg(failed.join(QStringLiteral("\n")));
+        }
+        if (failed.isEmpty())
+            QMessageBox::information(this, tr("Backup"), doneMsg);
+        else
+            QMessageBox::warning(this, tr("Backup"), doneMsg);
     }
 }
 
@@ -531,8 +549,17 @@ void DashboardWidget::onRestoreClicked()
                              {},
                              {},
                              selectedBackup,
+                             {},          // nothing to skip on restore
                              this);
     dlg.exec();
+
+    const QStringList failed = dlg.failedFiles();
+    if (!dlg.isCancelled() && !failed.isEmpty()) {
+        QMessageBox::warning(this, tr("Restore"),
+            tr("%n file(s) could not be restored (in use on the device?):\n%1", "",
+               failed.size())
+                .arg(failed.join(QStringLiteral("\n"))));
+    }
 }
 
 // ── Device info fetcher ───────────────────────────────────────────────────────

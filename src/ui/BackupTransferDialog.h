@@ -2,6 +2,7 @@
 
 #include <QDialog>
 #include <QFutureWatcher>
+#include <QSet>
 #include <QStringList>
 #include <atomic>
 
@@ -20,15 +21,27 @@ public:
         Restore
     };
 
+    /**
+     * @param skipFiles device paths to leave out of the transfer entirely — used
+     *        for files the user chose to skip because they're open on the Psion.
+     */
     BackupTransferDialog(RFSV *fs,
                          Mode mode,
                          const QStringList &drives,
                          const QStringList &excludePatterns,
                          const QString &basePath,
+                         const QStringList &skipFiles,
                          QWidget *parent = nullptr);
     ~BackupTransferDialog() override;
 
     bool isCancelled() const { return m_cancelFlag.load(); }
+
+    /**
+     * Files that could not be transferred (e.g. still open on the device). The
+     * run continues past them rather than aborting, so this may be non-empty even
+     * on an otherwise successful transfer.
+     */
+    QStringList failedFiles() const { return m_failedFiles; }
 
 public slots:
     void onChunkProgress(qulonglong totalForCurrentFile);
@@ -63,6 +76,8 @@ private:
     Mode m_mode;
     QStringList m_drives;
     QStringList m_excludePatterns;
+    QSet<QString> m_skipFiles;   // upper-cased device paths to leave out
+    QStringList m_failedFiles;   // files that errored; the run continues past them
     QString m_basePath;
 
     QLabel *m_statusLabel;

@@ -9,6 +9,7 @@
 #include <QEventLoop>
 #include <QMap>
 #include <QMessageBox>
+#include <QPushButton>
 #include <QSet>
 #include <QTimer>
 
@@ -23,11 +24,9 @@ QString normalizeProcessName(const char *raw)
     return p.trimmed();
 }
 
-QString buildConflictText(const QMap<QString, QStringList> &processToFiles)
+QString buildFileList(const QMap<QString, QStringList> &processToFiles)
 {
     QString text;
-    text += QObject::tr("The following apps are using files required for this operation:\n\n");
-
     for (auto it = processToFiles.constBegin(); it != processToFiles.constEnd(); ++it) {
         text += QStringLiteral("- ") + it.key() + QStringLiteral("\n");
         const QStringList files = it.value();
@@ -40,7 +39,14 @@ QString buildConflictText(const QMap<QString, QStringList> &processToFiles)
         }
         text += QLatin1Char('\n');
     }
+    return text;
+}
 
+QString buildConflictText(const QMap<QString, QStringList> &processToFiles)
+{
+    QString text = QObject::tr("The following apps are using files required for "
+                               "this operation:\n\n");
+    text += buildFileList(processToFiles);
     text += QObject::tr("Close these apps now and continue?");
     return text;
 }
@@ -141,6 +147,17 @@ bool anyTargetRunning(RPCS *rpcs, const QStringList &procs)
     return false;
 }
 
+QString buildManualText(const QString &operationName,
+                        const QMap<QString, QStringList> &processToFiles)
+{
+    QString text = QObject::tr("These files are open on the Psion and PsiConnect "
+                               "can't close them automatically:\n\n");
+    text += buildFileList(processToFiles);
+    text += QObject::tr("Close them on the device, then press Retry to continue with %1.")
+                .arg(operationName);
+    return text;
+}
+
 QStringList buildStopCandidates(RPCS *rpcs, const QString &ownerName)
 {
     QStringList candidates;
@@ -170,6 +187,58 @@ QStringList buildStopCandidates(RPCS *rpcs, const QString &ownerName)
     }
 
     return candidates;
+}
+
+// Ask the device to stop each owning app, then wait until the files are actually
+// released *and* those apps have really terminated (or we time out). Returns the
+// owners the device refused to stop, for reporting.
+//
+// stopProgram() only *asks* the Psion to quit — the app then flushes and releases
+// the file asynchronously, and may even raise a "Save changes?" dialog — so its
+// return code is best-effort diagnostics and the real gate is re-probing below.
+// We pump the event loop rather than blocking so the UI stays responsive.
+QStringList stopOwnersAndWait(RPCS *rpcs,
+                              PlpConnection *connection,
+                              const QMap<QString, QStringList> &processToFiles,
+                              const QStringList &filesToRecheck)
+{
+    QStringList stopErrors;
+    QStringList stoppedProcs;
+
+    for (auto it = processToFiles.constBegin(); it != processToFiles.constEnd(); ++it) {
+        const QStringList stopCandidates = buildStopCandidates(rpcs, it.key());
+        Enum<RFSV::errs> lastErr = RFSV::E_PSI_GEN_FAIL;
+        bool requested = false;
+
+        for (const QString &candidate : stopCandidates) {
+            const QByteArray procBytes = candidate.toLocal8Bit();
+            const Enum<RFSV::errs> err = rpcs->stopProgram(procBytes.constData());
+            lastErr = err;
+            if (err == RFSV::E_PSI_GEN_NONE || err == RFSV::E_PSI_FILE_EOF) {
+                requested = true;
+                stoppedProcs.append(candidate);   // confirm this one terminates below
+                break;
+            }
+        }
+
+        if (!requested) {
+            stopErrors.append(QObject::tr("%1 (%2)")
+                                  .arg(it.key(), QString::fromStdString(lastErr.toString())));
+        }
+    }
+
+    const int pollIntervalMs = 300;
+    const int maxWaitMs = 6000;
+    QList<OpenFileConflict> remaining = OpenFileGuard::findOpenFiles(connection, filesToRecheck);
+    for (int waited = 0;
+         (!remaining.isEmpty() || anyTargetRunning(rpcs, stoppedProcs)) && waited < maxWaitMs;
+         waited += pollIntervalMs) {
+        QEventLoop loop;
+        QTimer::singleShot(pollIntervalMs, &loop, &QEventLoop::quit);
+        loop.exec();
+        remaining = OpenFileGuard::findOpenFiles(connection, filesToRecheck);
+    }
+    return stopErrors;
 }
 
 }
@@ -215,22 +284,37 @@ QList<OpenFileConflict> OpenFileGuard::findOpenFiles(PlpConnection *connection,
         const QString fuserOwner = (fuserErr == RFSV::E_PSI_GEN_NONE)
                                        ? normalizeProcessName(owner) : QString();
 
+        // A clean fuser response means the device reports this file as open.
+        if (fuserErr != RFSV::E_PSI_GEN_NONE) continue;
+
         // Find the real, stoppable process holding this file.
         QString processName = ownerFromProcessList(running, path);
-        // Only fall back to fuser's string if it actually names a running process.
-        if (processName.isEmpty() && runningHasName(running, fuserOwner))
+        bool stoppable = !processName.isEmpty();
+        // Only treat fuser's string as stoppable if it names a running process.
+        if (!stoppable && runningHasName(running, fuserOwner)) {
             processName = fuserOwner;
+            stoppable = true;
+        }
+        // The device confirmed the lock even if we couldn't map it to something
+        // we can stop (typical on EPOC, where fuser names the open document
+        // rather than a stoppable process). Report it anyway so the caller can
+        // make the user close it — silently dropping it here is what let a
+        // backup sail past the check and then die mid-transfer on E_PSI_FILE_LOCKED.
+        if (processName.isEmpty()) {
+            if (fuserOwner.isEmpty()) continue;   // no evidence at all
+            processName = fuserOwner;
+        }
 
         qWarning().noquote() << "[OpenFileGuard]" << path
                              << "fuserErr=" << static_cast<int>(fuserErr)
                              << "fuserOwner=" << fuserOwner
-                             << "=> processName=" << processName;
-
-        if (processName.isEmpty()) continue;
+                             << "=> processName=" << processName
+                             << "stoppable=" << stoppable;
 
         OpenFileConflict c;
         c.filePath = path;
         c.processName = processName;
+        c.stoppable = stoppable;
         out.append(c);
     }
 
@@ -241,7 +325,8 @@ bool OpenFileGuard::promptAndClose(QWidget *parent,
                                    PlpConnection *connection,
                                    const QString &operationName,
                                    const QStringList &remoteFiles,
-                                   QString *errorMessage)
+                                   QString *errorMessage,
+                                   QStringList *skippedFiles)
 {
     if (errorMessage) errorMessage->clear();
     if (!connection || remoteFiles.isEmpty()) return true;
@@ -249,95 +334,92 @@ bool OpenFileGuard::promptAndClose(QWidget *parent,
     RPCS *rpcs = connection->rpcsHandle();
     if (!rpcs) return true;
 
-    const QList<OpenFileConflict> conflicts = findOpenFiles(connection, remoteFiles);
-    if (conflicts.isEmpty()) return true;
+    // Scan the whole set once; after that only re-probe the files that were
+    // actually blocking, so a retry doesn't re-walk an entire backup set.
+    QStringList toCheck = remoteFiles;
 
-    QMap<QString, QStringList> processToFiles;
-    for (const OpenFileConflict &c : conflicts) {
-        processToFiles[c.processName].append(c.filePath);
-    }
+    forever {
+        const QList<OpenFileConflict> conflicts = findOpenFiles(connection, toCheck);
+        if (conflicts.isEmpty()) return true;
 
-    const QString prompt = buildConflictText(processToFiles);
-    const int answer = QMessageBox::warning(parent,
-                                            operationName,
-                                            prompt,
-                                            QMessageBox::Yes | QMessageBox::No,
-                                            QMessageBox::No);
-    if (answer != QMessageBox::Yes) {
-        if (errorMessage) {
-            *errorMessage = QObject::tr("Operation canceled because files are open.");
+        toCheck.clear();
+        QMap<QString, QStringList> stoppable;
+        for (const OpenFileConflict &c : conflicts) {
+            toCheck.append(c.filePath);
+            if (c.stoppable)
+                stoppable[c.processName].append(c.filePath);
         }
-        return false;
-    }
 
-    // Request termination of each owning app. stopProgram() only *asks* the
-    // Psion to quit — the app then flushes its data and releases the file
-    // asynchronously, which can take a noticeable moment (and may even raise a
-    // "Save changes?" dialog on the device). We therefore treat stopProgram's
-    // return code as best-effort diagnostics only and gate the real decision on
-    // re-probing the files below.
-    QStringList stopErrors;
-    QStringList stoppedProcs;
-    for (auto it = processToFiles.constBegin(); it != processToFiles.constEnd(); ++it) {
-        const QStringList stopCandidates = buildStopCandidates(rpcs, it.key());
-        Enum<RFSV::errs> lastErr = RFSV::E_PSI_GEN_FAIL;
-        bool requested = false;
+        // 1) Close whatever the device will let us stop from here.
+        QStringList stopErrors;
+        if (!stoppable.isEmpty()) {
+            QMessageBox box(parent);
+            box.setIcon(QMessageBox::Warning);
+            box.setWindowTitle(operationName);
+            box.setText(buildConflictText(stoppable));
+            QPushButton *closeBtn = box.addButton(QObject::tr("Close Apps"),
+                                                  QMessageBox::AcceptRole);
+            QPushButton *skipBtn = skippedFiles
+                ? box.addButton(QObject::tr("Skip These Files"), QMessageBox::DestructiveRole)
+                : nullptr;
+            box.addButton(QMessageBox::Cancel);
+            box.setDefaultButton(closeBtn);
+            box.exec();
 
-        for (const QString &candidate : stopCandidates) {
-            const QByteArray procBytes = candidate.toLocal8Bit();
-            const Enum<RFSV::errs> err = rpcs->stopProgram(procBytes.constData());
-            lastErr = err;
-            if (err == RFSV::E_PSI_GEN_NONE || err == RFSV::E_PSI_FILE_EOF) {
-                requested = true;
-                stoppedProcs.append(candidate);  // confirm this one terminates below
-                break;
+            if (skipBtn && box.clickedButton() == skipBtn) {
+                *skippedFiles += toCheck;   // proceed without the locked files
+                return true;
             }
+            if (box.clickedButton() != closeBtn) {
+                if (errorMessage)
+                    *errorMessage = QObject::tr("Operation canceled because files are open.");
+                return false;
+            }
+            stopErrors = stopOwnersAndWait(rpcs, connection, stoppable, toCheck);
         }
 
-        if (!requested) {
-            stopErrors.append(QObject::tr("%1 (%2)").arg(it.key(), QString::fromStdString(lastErr.toString())));
-        }
-    }
+        const QList<OpenFileConflict> remaining = findOpenFiles(connection, toCheck);
+        if (remaining.isEmpty()) return true;
 
-    // Poll until the device has actually released the files AND the apps we asked
-    // to stop have really terminated, or we time out. The file-released check
-    // (NCP_STOP_FILE / fuser) can briefly read "released" while the app is still
-    // flushing — which is how a download then fails with E_PSI_FILE_LOCKED — so we
-    // also confirm termination via NCP_PROG_RUNNING (queryProgram). If an app is
-    // sitting on a "Save changes?" dialog it stays running, so we wait it out and
-    // report rather than charging ahead. We pump the event loop instead of
-    // blocking so the UI stays responsive.
-    const int pollIntervalMs = 300;
-    const int maxWaitMs = 6000;
-    QList<OpenFileConflict> remaining = findOpenFiles(connection, remoteFiles);
-    for (int waited = 0;
-         (!remaining.isEmpty() || anyTargetRunning(rpcs, stoppedProcs)) && waited < maxWaitMs;
-         waited += pollIntervalMs) {
-        QEventLoop loop;
-        QTimer::singleShot(pollIntervalMs, &loop, &QEventLoop::quit);
-        loop.exec();
-        remaining = findOpenFiles(connection, remoteFiles);
-    }
-
-    if (!remaining.isEmpty()) {
-        QStringList locked;
+        // 2) Whatever is still locked has to be closed on the device by hand —
+        // typically an EPOC app whose owner we can name but can't stop. Offer a
+        // retry so the operation is *gated* on the files being free, rather than
+        // proceeding and dying mid-transfer with E_PSI_FILE_LOCKED.
+        toCheck.clear();
+        QMap<QString, QStringList> stillOpen;
         for (const OpenFileConflict &c : remaining) {
-            locked.append(QStringLiteral("%1 (%2)").arg(c.filePath, c.processName));
+            toCheck.append(c.filePath);
+            stillOpen[c.processName].append(c.filePath);
         }
-        locked.removeDuplicates();
 
-        QString msg = QObject::tr("Some files are still open after closing attempts:\n%1")
-                          .arg(locked.join(QStringLiteral("\n")));
+        QString msg = buildManualText(operationName, stillOpen);
         if (!stopErrors.isEmpty()) {
             msg += QObject::tr("\n\nThe device declined to close:\n%1\n"
                                "If an app is showing a \"Save changes?\" prompt on the "
-                               "Psion, answer it and try again.")
+                               "Psion, answer it first.")
                        .arg(stopErrors.join(QStringLiteral("\n")));
         }
-        QMessageBox::warning(parent, operationName, msg);
-        if (errorMessage) *errorMessage = msg;
-        return false;
-    }
 
-    return true;
+        QMessageBox box(parent);
+        box.setIcon(QMessageBox::Warning);
+        box.setWindowTitle(operationName);
+        box.setText(msg);
+        QPushButton *retryBtn = box.addButton(QMessageBox::Retry);
+        QPushButton *skipBtn = skippedFiles
+            ? box.addButton(QObject::tr("Skip These Files"), QMessageBox::DestructiveRole)
+            : nullptr;
+        box.addButton(QMessageBox::Cancel);
+        box.setDefaultButton(retryBtn);
+        box.exec();
+
+        if (skipBtn && box.clickedButton() == skipBtn) {
+            *skippedFiles += toCheck;   // proceed without the still-locked files
+            return true;
+        }
+        if (box.clickedButton() != retryBtn) {
+            if (errorMessage) *errorMessage = msg;
+            return false;
+        }
+        // else: loop and re-probe the still-locked files
+    }
 }

@@ -22,6 +22,7 @@ BackupTransferDialog::BackupTransferDialog(RFSV *fs,
                                            const QStringList &drives,
                                            const QStringList &excludePatterns,
                                            const QString &basePath,
+                                           const QStringList &skipFiles,
                                            QWidget *parent)
     : QDialog(parent)
     , m_fs(fs)
@@ -42,6 +43,10 @@ BackupTransferDialog::BackupTransferDialog(RFSV *fs,
     , m_totalFiles(0)
     , m_doneFiles(0)
 {
+    // Device paths are case-insensitive; normalise so the scan can match exactly.
+    for (const QString &f : skipFiles)
+        m_skipFiles.insert(f.toUpper());
+
     setModal(true);
     setWindowTitle(mode == Mode::Backup ? tr("Backup in Progress") : tr("Restore in Progress"));
     resize(520, 180);
@@ -114,6 +119,10 @@ bool BackupTransferDialog::scanRemoteDir(const QString &remoteDir,
             : (relativePosixPath + QLatin1Char('/') + name);
 
         if (matchesExclude(childRemote) || matchesExclude(childRelPosix)) {
+            continue;
+        }
+        // Files the user chose to skip because they're open on the device.
+        if (!isDir && m_skipFiles.contains(childRemote.toUpper())) {
             continue;
         }
 
@@ -272,16 +281,16 @@ void BackupTransferDialog::runWorker()
         }
 
         if (e != RFSV::E_PSI_GEN_NONE) {
-            QMetaObject::invokeMethod(this, [this, item, e]() {
-                QMessageBox::warning(this, tr("Transfer Error"),
-                                     tr("Failed to transfer %1: %2")
-                                         .arg(item.displayName, QString::fromStdString(e.toString())));
-            }, Qt::QueuedConnection);
-            return;
+            // Don't abandon the whole run for one file. A file can be locked by an
+            // app the pre-flight couldn't close — or opened on the device *during*
+            // a long transfer — so record it, keep going, and report at the end.
+            m_failedFiles.append(tr("%1 (%2)").arg(item.displayName,
+                                                   QString::fromStdString(e.toString())));
+        } else {
+            m_doneFiles++;
         }
 
-        m_doneFiles++;
-        m_doneBytes += item.size;
+        m_doneBytes += item.size;   // keep overall progress honest either way
         if (m_totalBytes > 0) {
             const int ov = int((m_doneBytes * 100) / m_totalBytes);
             QMetaObject::invokeMethod(m_overallBar, "setValue", Qt::QueuedConnection, Q_ARG(int, ov));
@@ -307,6 +316,9 @@ void BackupTransferDialog::onFinished()
 {
     if (isCancelled()) {
         m_statusLabel->setText(tr("Operation cancelled."));
+    } else if (!m_failedFiles.isEmpty()) {
+        m_statusLabel->setText(tr("Operation complete — %n file(s) could not be transferred.",
+                                  "", m_failedFiles.size()));
     } else {
         m_statusLabel->setText(tr("Operation complete."));
     }
