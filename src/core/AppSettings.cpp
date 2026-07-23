@@ -21,29 +21,11 @@ const QString kKeyProxyAutoStart = QStringLiteral("proxy/autoStart");
 const QString kKeyProxyCharset   = QStringLiteral("proxy/charset");
 constexpr int kDefaultProxyPort  = 8080;
 
-const QString kKeyMailPop3Host  = QStringLiteral("mail/pop3Host");
-const QString kKeyMailPop3Port  = QStringLiteral("mail/pop3Port");
-const QString kKeyMailPop3Stls  = QStringLiteral("mail/pop3StartTls");
-const QString kKeyMailSmtpHost  = QStringLiteral("mail/smtpHost");
-const QString kKeyMailSmtpPort  = QStringLiteral("mail/smtpPort");
-const QString kKeyMailSmtpStls  = QStringLiteral("mail/smtpStartTls");
-const QString kKeyMailLocalPop3 = QStringLiteral("mail/localPop3Port");
-const QString kKeyMailLocalSmtp = QStringLiteral("mail/localSmtpPort");
-const QString kKeyMailAutoStart = QStringLiteral("mail/autoStart");
-
-// Read a port setting, falling back when unset or out of range.
-int portSetting(const QString &key, int fallback)
-{
-    QSettings s;
-    const int p = s.value(key, fallback).toInt();
-    return (p < 1 || p > 65535) ? fallback : p;
-}
-
-void setPortSetting(const QString &key, int port, int fallback)
-{
-    QSettings s;
-    s.setValue(key, (port < 1 || port > 65535) ? fallback : port);
-}
+const QString kKeyMailIntercept      = QStringLiteral("mail/interceptEnabled");
+const QString kKeyMailInterceptPorts = QStringLiteral("mail/interceptPorts");
+const QString kKeyMailSlim           = QStringLiteral("mail/slimMessages");
+const QString kKeyMailStripHtml      = QStringLiteral("mail/stripHtml");
+const QString kKeyMailStripAttachKb  = QStringLiteral("mail/stripAttachmentsOverKb");
 
 // Return a trimmed string setting, substituting a fallback when unset/blank.
 QString stringSetting(const QString &key, const QString &fallback)
@@ -233,75 +215,87 @@ void AppSettings::setProxyCharset(const QString &charset)
     s.setValue(kKeyProxyCharset, charset.trimmed());
 }
 
-// ── Mail relay ─────────────────────────────────────────────────────────────
+// ── Mail interception ──────────────────────────────────────────────────────
 
-QString AppSettings::mailPop3Host()
+bool AppSettings::mailInterceptEnabled()
 {
     QSettings s;
-    return s.value(kKeyMailPop3Host).toString().trimmed();
+    return s.value(kKeyMailIntercept, true).toBool();
 }
 
-void AppSettings::setMailPop3Host(const QString &host)
+void AppSettings::setMailInterceptEnabled(bool on)
 {
     QSettings s;
-    s.setValue(kKeyMailPop3Host, host.trimmed());
+    s.setValue(kKeyMailIntercept, on);
 }
 
-int  AppSettings::mailPop3Port()          { return portSetting(kKeyMailPop3Port, 995); }
-void AppSettings::setMailPop3Port(int p)  { setPortSetting(kKeyMailPop3Port, p, 995); }
-
-bool AppSettings::mailPop3StartTls()
+QList<int> AppSettings::mailDefaultInterceptPorts()
 {
-    QSettings s;
-    return s.value(kKeyMailPop3Stls, false).toBool();
+    return { 25, 110, 143, 465, 587, 993, 995 };
 }
 
-void AppSettings::setMailPop3StartTls(bool on)
+QList<int> AppSettings::mailInterceptPorts()
 {
     QSettings s;
-    s.setValue(kKeyMailPop3Stls, on);
+    const QVariant v = s.value(kKeyMailInterceptPorts);
+    if (!v.isValid())
+        return mailDefaultInterceptPorts();
+
+    QList<int> ports;
+    const QStringList parts = v.toString().split(QLatin1Char(','), Qt::SkipEmptyParts);
+    for (const QString &p : parts) {
+        bool ok = false;
+        const int n = p.trimmed().toInt(&ok);
+        if (ok && n >= 1 && n <= 65535 && !ports.contains(n))
+            ports.append(n);
+    }
+    return ports.isEmpty() ? mailDefaultInterceptPorts() : ports;
 }
 
-QString AppSettings::mailSmtpHost()
+void AppSettings::setMailInterceptPorts(const QList<int> &ports)
 {
+    QStringList parts;
+    for (int n : ports) {
+        if (n >= 1 && n <= 65535)
+            parts << QString::number(n);
+    }
     QSettings s;
-    return s.value(kKeyMailSmtpHost).toString().trimmed();
+    s.setValue(kKeyMailInterceptPorts, parts.join(QLatin1Char(',')));
 }
 
-void AppSettings::setMailSmtpHost(const QString &host)
+bool AppSettings::mailSlimMessages()
 {
     QSettings s;
-    s.setValue(kKeyMailSmtpHost, host.trimmed());
+    return s.value(kKeyMailSlim, true).toBool();
 }
 
-int  AppSettings::mailSmtpPort()          { return portSetting(kKeyMailSmtpPort, 465); }
-void AppSettings::setMailSmtpPort(int p)  { setPortSetting(kKeyMailSmtpPort, p, 465); }
-
-bool AppSettings::mailSmtpStartTls()
+void AppSettings::setMailSlimMessages(bool on)
 {
     QSettings s;
-    return s.value(kKeyMailSmtpStls, false).toBool();
+    s.setValue(kKeyMailSlim, on);
 }
 
-void AppSettings::setMailSmtpStartTls(bool on)
+bool AppSettings::mailStripHtml()
 {
     QSettings s;
-    s.setValue(kKeyMailSmtpStls, on);
+    return s.value(kKeyMailStripHtml, true).toBool();
 }
 
-int  AppSettings::mailLocalPop3Port()         { return portSetting(kKeyMailLocalPop3, 1110); }
-void AppSettings::setMailLocalPop3Port(int p) { setPortSetting(kKeyMailLocalPop3, p, 1110); }
-int  AppSettings::mailLocalSmtpPort()         { return portSetting(kKeyMailLocalSmtp, 1025); }
-void AppSettings::setMailLocalSmtpPort(int p) { setPortSetting(kKeyMailLocalSmtp, p, 1025); }
-
-bool AppSettings::mailAutoStart()
+void AppSettings::setMailStripHtml(bool on)
 {
     QSettings s;
-    return s.value(kKeyMailAutoStart, true).toBool();
+    s.setValue(kKeyMailStripHtml, on);
 }
 
-void AppSettings::setMailAutoStart(bool on)
+int AppSettings::mailStripAttachmentsOverKb()
 {
     QSettings s;
-    s.setValue(kKeyMailAutoStart, on);
+    const int kb = s.value(kKeyMailStripAttachKb, 50).toInt();
+    return kb < 0 ? 0 : kb;
+}
+
+void AppSettings::setMailStripAttachmentsOverKb(int kb)
+{
+    QSettings s;
+    s.setValue(kKeyMailStripAttachKb, kb < 0 ? 0 : kb);
 }

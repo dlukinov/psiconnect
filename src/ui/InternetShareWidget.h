@@ -2,11 +2,12 @@
 
 #include <QWidget>
 #include <QElapsedTimer>
+#include <QHash>
 
 class ConnectionManager;
 class InternetShareManager;
 class TranscodingProxy;
-class TlsRelay;
+class MailInterceptor;
 class PdaProfile;
 
 QT_BEGIN_NAMESPACE
@@ -17,8 +18,9 @@ class QTextBrowser;
 class QFrame;
 class QTimer;
 class QLineEdit;
-class QSpinBox;
 class QCheckBox;
+class QSpinBox;
+class QTableWidget;
 QT_END_NAMESPACE
 
 /**
@@ -36,8 +38,7 @@ public:
     InternetShareWidget(ConnectionManager *conn,
                         InternetShareManager *share,
                         TranscodingProxy *proxy,
-                        TlsRelay *pop3Relay,
-                        TlsRelay *smtpRelay,
+                        MailInterceptor *mail,
                         QWidget *parent = nullptr);
 
     /** Point the page at the profile to share (from the dashboard selection). */
@@ -58,6 +59,8 @@ private slots:
     void onProxyStopped();
     void onMailToggle();
     void onMailStateChanged();
+    void onMailSession(int id, const QString &server, const QString &protocol,
+                       const QString &security, qint64 bytes, bool active);
 
 private:
     void setupUi();
@@ -66,8 +69,7 @@ private:
     void updateGuide();
     void updateTraffic();   // uptime + PPP byte counters (on a 1 s timer while active)
     void buildMailGroup(QWidget *parent, class QVBoxLayout *into);
-    void saveMailSettings();       // fields -> AppSettings
-    void applyMailSettings();      // AppSettings -> relay upstream config
+    void saveMailPorts();          // port field -> AppSettings
     void updateMailControls();     // status pill, button text, device instructions
     void updateMailStats();
     void setStatus(const QString &color, const QString &text);
@@ -76,8 +78,7 @@ private:
     ConnectionManager    *m_conn;
     InternetShareManager *m_share;
     TranscodingProxy     *m_proxy;
-    TlsRelay             *m_pop3;
-    TlsRelay             *m_smtp;
+    MailInterceptor      *m_mail;
     PdaProfile           *m_profile{nullptr};
 
     QLabel      *m_statusLabel;
@@ -98,19 +99,17 @@ private:
     QLabel      *m_proxyStatus;
     QPushButton *m_proxyBtn;
 
-    // Mail relay: settings, device instructions and live statistics.
-    QLineEdit   *m_popHostEdit;
-    QSpinBox    *m_popPortSpin;
-    QCheckBox   *m_popStartTls;
-    QLineEdit   *m_smtpHostEdit;
-    QSpinBox    *m_smtpPortSpin;
-    QCheckBox   *m_smtpStartTls;
-    QSpinBox    *m_localPopSpin;
-    QSpinBox    *m_localSmtpSpin;
+    // Mail interception: zero-config, with a live table of intercepted sessions.
+    QCheckBox   *m_mailEnable;
+    QLineEdit   *m_mailPortsEdit;
+    QCheckBox   *m_mailSlim;         // slim fetched messages for the small device
+    QCheckBox   *m_mailStripHtml;    // convert HTML-only bodies to plain text
+    QSpinBox    *m_mailAttachCap;    // strip attachments over N KB (0 = keep all)
     QLabel      *m_mailStatus;
-    QPushButton *m_mailBtn;
     QLabel      *m_mailInstructions;
+    QTableWidget *m_mailTable;
     QLabel      *m_mailStats;
+    QHash<int, int> m_mailRows;   // session id -> table row
 
     QTimer        *m_statsTimer{nullptr};
     QElapsedTimer  m_uptime;

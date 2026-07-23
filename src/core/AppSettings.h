@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QList>
 #include <QString>
 #include <QStringList>
 
@@ -87,36 +88,43 @@ void setProxyAutoStart(bool on);
 QString proxyCharset();
 void    setProxyCharset(const QString &charset);
 
-// ── Mail relay ─────────────────────────────────────────────────────────────
-// TLS-terminating SMTP/POP3 relay, so the device's mail client (which has no
-// usable TLS) can reach a modern mail server. Deliberately stores no account
-// credentials: the relay is transparent, so the device sends USER/PASS itself.
-// Unprivileged — the local ports are high by default.
+// ── Mail interception ──────────────────────────────────────────────────────
+// The device's mail client has no usable TLS and holds several accounts on
+// different providers, so a single configured relay is no use. Instead the
+// share's iptables rules REDIRECT the device's mail connections into PsiConnect,
+// which recovers each real destination and upgrades it to modern TLS. There is
+// nothing to configure per account and no credentials are ever stored — the
+// device sends USER/PASS through the transparent tunnel itself.
 
-/** Upstream POP3 server to fetch mail from. */
-QString mailPop3Host();
-void    setMailPop3Host(const QString &host);
-int     mailPop3Port();            ///< default 995 (POP3S)
-void    setMailPop3Port(int port);
-bool    mailPop3StartTls();        ///< false = implicit TLS, true = STARTTLS
-void    setMailPop3StartTls(bool on);
+/** Intercept the device's mail connections and TLS-upgrade them. Default true. */
+bool mailInterceptEnabled();
+void setMailInterceptEnabled(bool on);
 
-/** Upstream SMTP server to send mail through. */
-QString mailSmtpHost();
-void    setMailSmtpHost(const QString &host);
-int     mailSmtpPort();            ///< default 465 (SMTPS)
-void    setMailSmtpPort(int port);
-bool    mailSmtpStartTls();        ///< false = implicit TLS, true = STARTTLS
-void    setMailSmtpStartTls(bool on);
+/**
+ * TCP destination ports to intercept on the PPP link. The Psion's client allows
+ * nonstandard ports, so this is editable. Default is the standard mail set
+ * (25, 110, 143, 465, 587, 993, 995). Values out of range are dropped; empty
+ * falls back to the default.
+ */
+QList<int> mailInterceptPorts();
+void       setMailInterceptPorts(const QList<int> &ports);
+/** The built-in default port set, also used when the stored list is empty. */
+QList<int> mailDefaultInterceptPorts();
 
-/** Ports PsiConnect listens on for the device (kept >1024 to avoid needing root). */
-int  mailLocalPop3Port();          ///< default 1110
-void setMailLocalPop3Port(int port);
-int  mailLocalSmtpPort();          ///< default 1025
-void setMailLocalSmtpPort(int port);
+/**
+ * Slim fetched POP3 messages so a memory-starved Psion can hold them: keep the
+ * plain-text part, drop the HTML twin, and recode text to the device charset.
+ */
+bool mailSlimMessages();
+void setMailSlimMessages(bool on);
 
-/** Start the mail relay automatically when Internet sharing goes active. */
-bool mailAutoStart();
-void setMailAutoStart(bool on);
+/** When slimming, also convert an HTML-only body to plain text. Default true. */
+bool mailStripHtml();
+void setMailStripHtml(bool on);
+
+/** When slimming, replace attachments larger than this many KB with a note.
+ *  0 = keep every attachment. Default 50. */
+int  mailStripAttachmentsOverKb();
+void setMailStripAttachmentsOverKb(int kb);
 
 } // namespace AppSettings

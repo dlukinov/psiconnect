@@ -1,0 +1,414 @@
+#include "MailMessageFilter.h"
+
+#include <QList>
+#include <QString>
+#include <QStringList>
+#include <QTextCodec>
+#include <QTextDocument>
+
+namespace {
+
+const char *const kCRLF = "\r\n";
+
+// One MIME entity: its header block (no trailing blank line) and its body.
+struct Entity {
+    QByteArray headers;
+    QByteArray body;
+};
+
+// ── Header helpers ──────────────────────────────────────────────────────────
+
+// Split a message/part into (headers, body) at the first blank line.
+Entity splitEntity(const QByteArray &raw)
+{
+    int sep = raw.indexOf("\r\n\r\n");
+    int skip = 4;
+    if (sep < 0) { sep = raw.indexOf("\n\n"); skip = 2; }
+    if (sep < 0)
+        return { raw, QByteArray() };            // all headers, no body
+    return { raw.left(sep), raw.mid(sep + skip) };
+}
+
+// Unfold a header block into individual "Name: value" logical lines (continuation
+// lines that start with whitespace are joined onto the preceding line).
+QList<QByteArray> logicalHeaderLines(const QByteArray &headers)
+{
+    QList<QByteArray> lines;
+    const QList<QByteArray> raw = headers.split('\n');
+    for (QByteArray line : raw) {
+        if (line.endsWith('\r')) line.chop(1);
+        if (line.isEmpty()) continue;
+        if ((line.at(0) == ' ' || line.at(0) == '\t') && !lines.isEmpty())
+            lines.last() += ' ' + line.trimmed();
+        else
+            lines.append(line);
+    }
+    return lines;
+}
+
+QByteArray headerValue(const QByteArray &headers, const char *name)
+{
+    const QByteArray want = QByteArray(name).toLower() + ':';
+    for (const QByteArray &line : logicalHeaderLines(headers)) {
+        if (line.left(want.size()).toLower() == want)
+            return line.mid(want.size()).trimmed();
+    }
+    return {};
+}
+
+// The media type of a Content-Type value, lowercased ("text/html"); default when absent.
+QByteArray mediaType(const QByteArray &contentType)
+{
+    QByteArray mt = contentType;
+    const int semi = mt.indexOf(';');
+    if (semi >= 0) mt = mt.left(semi);
+    return mt.trimmed().toLower();
+}
+
+// A named parameter from a Content-Type / Content-Disposition value (unquoted).
+QByteArray typeParam(const QByteArray &value, const char *param)
+{
+    const QByteArray key = QByteArray(param).toLower();
+    const QList<QByteArray> bits = value.split(';');
+    for (int i = 1; i < bits.size(); ++i) {
+        QByteArray b = bits.at(i).trimmed();
+        const int eq = b.indexOf('=');
+        if (eq < 0) continue;
+        if (b.left(eq).trimmed().toLower() != key) continue;
+        QByteArray v = b.mid(eq + 1).trimmed();
+        if (v.startsWith('"') && v.endsWith('"') && v.size() >= 2)
+            v = v.mid(1, v.size() - 2);
+        return v;
+    }
+    return {};
+}
+
+// Rebuild a header block, dropping every Content-* header, then appending ours.
+QByteArray withContentHeaders(const QByteArray &headers,
+                              const QByteArray &contentType,
+                              const QByteArray &cte)
+{
+    QByteArray out;
+    bool haveMime = false;
+    for (const QByteArray &line : logicalHeaderLines(headers)) {
+        const QByteArray lower = line.toLower();
+        if (lower.startsWith("content-type:") || lower.startsWith("content-transfer-encoding:")
+            || lower.startsWith("content-disposition:") || lower.startsWith("content-length:")
+            || lower.startsWith("content-id:") || lower.startsWith("content-description:"))
+            continue;
+        if (lower.startsWith("mime-version:")) haveMime = true;
+        out += line + kCRLF;
+    }
+    if (!haveMime) out += "MIME-Version: 1.0\r\n";
+    out += "Content-Type: " + contentType + kCRLF;
+    out += "Content-Transfer-Encoding: " + cte + kCRLF;
+    return out;
+}
+
+// Just the Content-Type / Content-Transfer-Encoding lines of a part (for promoting
+// a chosen alternative into its parent).
+QByteArray contentHeadersOf(const QByteArray &headers)
+{
+    QByteArray out;
+    for (const QByteArray &line : logicalHeaderLines(headers)) {
+        const QByteArray lower = line.toLower();
+        if (lower.startsWith("content-type:") || lower.startsWith("content-transfer-encoding:"))
+            out += line + kCRLF;
+    }
+    return out;
+}
+
+QByteArray replaceContentHeaders(const QByteArray &outer, const QByteArray &inner)
+{
+    QByteArray out;
+    bool haveMime = false;
+    for (const QByteArray &line : logicalHeaderLines(outer)) {
+        const QByteArray lower = line.toLower();
+        if (lower.startsWith("content-type:") || lower.startsWith("content-transfer-encoding:")
+            || lower.startsWith("content-disposition:") || lower.startsWith("content-length:")
+            || lower.startsWith("content-id:") || lower.startsWith("content-description:"))
+            continue;
+        if (lower.startsWith("mime-version:")) haveMime = true;
+        out += line + kCRLF;
+    }
+    if (!haveMime) out += "MIME-Version: 1.0\r\n";
+    out += inner;
+    return out;
+}
+
+// ── Content-Transfer-Encoding ───────────────────────────────────────────────
+
+QByteArray decodeQuotedPrintable(const QByteArray &in)
+{
+    QByteArray out;
+    out.reserve(in.size());
+    for (int i = 0; i < in.size(); ++i) {
+        const char c = in.at(i);
+        if (c != '=') { out += c; continue; }
+        if (i + 1 < in.size() && (in.at(i + 1) == '\r' || in.at(i + 1) == '\n')) {
+            // soft line break: skip the CR and/or LF
+            if (in.at(i + 1) == '\r' && i + 2 < in.size() && in.at(i + 2) == '\n') i += 2;
+            else i += 1;
+            continue;
+        }
+        if (i + 2 < in.size()) {
+            bool ok = false;
+            const int v = in.mid(i + 1, 2).toInt(&ok, 16);
+            if (ok) { out += char(v); i += 2; continue; }
+        }
+        out += c;   // stray '=' — keep it
+    }
+    return out;
+}
+
+QByteArray decodeCte(const QByteArray &body, const QByteArray &cte)
+{
+    const QByteArray c = cte.toLower();
+    if (c == "base64")           return QByteArray::fromBase64(body);
+    if (c == "quoted-printable") return decodeQuotedPrintable(body);
+    return body;                 // 7bit / 8bit / binary / unknown
+}
+
+// ── Charset ─────────────────────────────────────────────────────────────────
+
+QByteArray charsetOf(const QByteArray &contentType)
+{
+    const QByteArray cs = typeParam(contentType, "charset");
+    return cs.isEmpty() ? QByteArray("UTF-8") : cs;
+}
+
+// Decode source bytes to text, then re-encode to the device charset. When no
+// target is set (or its codec is missing) the text is emitted as UTF-8.
+QByteArray recodeText(const QByteArray &bytes, const QByteArray &srcCharset,
+                      const QByteArray &targetCharset, QByteArray *usedCharset)
+{
+    QTextCodec *src = QTextCodec::codecForName(srcCharset);
+    if (!src) src = QTextCodec::codecForName("UTF-8");
+    const QString text = src->toUnicode(bytes);
+
+    QTextCodec *dst = targetCharset.isEmpty() ? nullptr
+                                              : QTextCodec::codecForName(targetCharset);
+    if (dst) {
+        if (usedCharset) *usedCharset = targetCharset;
+        return dst->fromUnicode(text);
+    }
+    if (usedCharset) *usedCharset = "UTF-8";
+    return text.toUtf8();
+}
+
+// ── Attachment handling ─────────────────────────────────────────────────────
+
+bool isAttachment(const QByteArray &headers, const QByteArray &mt)
+{
+    const QByteArray disp = headerValue(headers, "Content-Disposition").toLower();
+    if (disp.startsWith("attachment")) return true;
+    // Anything that isn't text or a container is a payload the device can't use
+    // (images, PDFs, office docs, …) — treat inline images as attachments too.
+    return !mt.startsWith("text/") && !mt.startsWith("multipart/") && !mt.startsWith("message/");
+}
+
+QByteArray humanSize(int bytes)
+{
+    if (bytes >= 1024 * 1024)
+        return QByteArray::number(bytes / (1024.0 * 1024.0), 'f', 1) + " MB";
+    if (bytes >= 1024)
+        return QByteArray::number(bytes / 1024.0, 'f', 1) + " KB";
+    return QByteArray::number(bytes) + " B";
+}
+
+Entity attachmentNote(const Entity &e)
+{
+    const QByteArray ct = headerValue(e.headers, "Content-Type");
+    const QByteArray disp = headerValue(e.headers, "Content-Disposition");
+    QByteArray name = typeParam(disp, "filename");
+    if (name.isEmpty()) name = typeParam(ct, "name");
+    if (name.isEmpty()) name = "unnamed";
+
+    Entity note;
+    note.headers = "Content-Type: text/plain; charset=us-ascii\r\n"
+                   "Content-Transfer-Encoding: 7bit";
+    note.body = "[attachment removed by PsiConnect: " + name + ", "
+                + humanSize(e.body.size()) + "]\r\n";
+    return note;
+}
+
+// ── Multipart split / join ──────────────────────────────────────────────────
+
+// Find "--boundary" only at a line start (position 0 or right after a newline),
+// so a boundary string appearing inside content can't be mistaken for a delimiter.
+int findBoundary(const QByteArray &body, const QByteArray &dash, int from)
+{
+    int pos = body.indexOf(dash, from);
+    while (pos > 0 && body.at(pos - 1) != '\n')
+        pos = body.indexOf(dash, pos + 1);
+    return pos;
+}
+
+QList<Entity> splitMultipart(const QByteArray &body, const QByteArray &boundary)
+{
+    QList<Entity> parts;
+    const QByteArray dash = "--" + boundary;
+    int pos = findBoundary(body, dash, 0);
+    while (pos >= 0) {
+        int after = pos + dash.size();
+        if (body.mid(after, 2) == "--") break;                 // closing delimiter
+        // Step past the CRLF that ends the boundary line.
+        if (body.mid(after, 2) == "\r\n") after += 2;
+        else if (after < body.size() && body.at(after) == '\n') after += 1;
+
+        const int next = findBoundary(body, dash, after);
+        if (next < 0) break;
+        QByteArray raw = body.mid(after, next - after);
+        // The CRLF immediately before the next boundary belongs to the framing.
+        if (raw.endsWith("\r\n")) raw.chop(2);
+        else if (raw.endsWith("\n")) raw.chop(1);
+        parts.append(splitEntity(raw));
+        pos = next;
+    }
+    return parts;
+}
+
+QByteArray joinMultipart(const QList<Entity> &parts, const QByteArray &boundary)
+{
+    QByteArray out;
+    for (const Entity &p : parts) {
+        out += "--" + boundary + kCRLF;
+        out += p.headers + "\r\n\r\n" + p.body;
+        if (!out.endsWith("\r\n")) out += kCRLF;
+    }
+    out += "--" + boundary + "--" + kCRLF;
+    return out;
+}
+
+// ── The recursive slimmer ───────────────────────────────────────────────────
+
+Entity process(const Entity &e, const MailMessageFilter::Options &opt)
+{
+    const QByteArray ct = headerValue(e.headers, "Content-Type");
+    const QByteArray mt = mediaType(ct);
+    const QByteArray cte = headerValue(e.headers, "Content-Transfer-Encoding");
+
+    if (mt.startsWith("multipart/")) {
+        const QByteArray boundary = typeParam(ct, "boundary");
+        if (boundary.isEmpty()) return e;                      // unparseable — pass through
+        QList<Entity> parts = splitMultipart(e.body, boundary);
+        if (parts.isEmpty()) return e;
+
+        if (mt == "multipart/alternative") {
+            // Prefer the plain-text alternative; else fall back to (converted) HTML.
+            int plain = -1, html = -1;
+            for (int i = 0; i < parts.size(); ++i) {
+                const QByteArray pmt = mediaType(headerValue(parts.at(i).headers, "Content-Type"));
+                if (pmt == "text/plain" && plain < 0) plain = i;
+                else if (pmt == "text/html" && html < 0) html = i;
+            }
+            const int pick = plain >= 0 ? plain : (html >= 0 ? html : parts.size() - 1);
+            const Entity chosen = process(parts.at(pick), opt);
+            // Collapse the alternative to the single chosen part.
+            return { replaceContentHeaders(e.headers, contentHeadersOf(chosen.headers)),
+                     chosen.body };
+        }
+
+        // multipart/mixed, /related, … — recurse, dropping oversized payloads.
+        QList<Entity> out;
+        const int cap = opt.stripAttachmentsOverKb * 1024;
+        for (const Entity &p : parts) {
+            const QByteArray pmt = mediaType(headerValue(p.headers, "Content-Type"));
+            if (cap > 0 && isAttachment(p.headers, pmt) && p.body.size() > cap)
+                out.append(attachmentNote(p));
+            else
+                out.append(process(p, opt));
+        }
+        return { e.headers, joinMultipart(out, boundary) };
+    }
+
+    if (mt == "text/html" && opt.stripHtml) {
+        const QByteArray decoded = decodeCte(e.body, cte);
+        QTextCodec *src = QTextCodec::codecForName(charsetOf(ct));
+        if (!src) src = QTextCodec::codecForName("UTF-8");
+        QTextDocument doc;
+        doc.setHtml(src->toUnicode(decoded));
+        const QString text = doc.toPlainText();
+
+        QByteArray used = "UTF-8";
+        QByteArray bytes;
+        QTextCodec *dst = opt.targetCharset.isEmpty() ? nullptr
+                                                      : QTextCodec::codecForName(opt.targetCharset);
+        if (dst) { bytes = dst->fromUnicode(text); used = opt.targetCharset; }
+        else       bytes = text.toUtf8();
+
+        return { withContentHeaders(e.headers, "text/plain; charset=" + used, "8bit"), bytes };
+    }
+
+    if (mt == "text/plain" || (mt.isEmpty() && !e.body.isEmpty())) {
+        const QByteArray decoded = decodeCte(e.body, cte);
+        QByteArray used;
+        const QByteArray bytes = recodeText(decoded, charsetOf(ct), opt.targetCharset, &used);
+        return { withContentHeaders(e.headers, "text/plain; charset=" + used, "8bit"), bytes };
+    }
+
+    // A bare top-level attachment (rare) — strip if oversized.
+    const int cap = opt.stripAttachmentsOverKb * 1024;
+    if (cap > 0 && isAttachment(e.headers, mt) && e.body.size() > cap)
+        return attachmentNote(e);
+
+    return e;
+}
+
+} // namespace
+
+QByteArray MailMessageFilter::slim(const QByteArray &message, const Options &opt,
+                                   qint64 *bytesSaved)
+{
+    const Entity in = splitEntity(message);
+    if (in.headers.isEmpty()) {                    // not a real message — leave it
+        if (bytesSaved) *bytesSaved = 0;
+        return message;
+    }
+
+    const Entity out = process(in, opt);
+    QByteArray result = out.headers + "\r\n\r\n" + out.body;
+
+    if (bytesSaved)
+        *bytesSaved = message.size() > result.size() ? message.size() - result.size() : 0;
+
+    // Never make things worse: if the rewrite somehow grew the message, keep the
+    // original (slimming is meant to shrink, and a bigger message helps no one).
+    return result.size() < message.size() ? result : message;
+}
+
+QByteArray MailMessageFilter::dotStuff(const QByteArray &body)
+{
+    QByteArray out;
+    out.reserve(body.size() + 16);
+    int start = 0;
+    while (start <= body.size()) {
+        int nl = body.indexOf('\n', start);
+        const bool last = (nl < 0);
+        const int end = last ? body.size() : nl + 1;
+        const QByteArray line = body.mid(start, end - start);
+        if (line.startsWith('.')) out += '.';
+        out += line;
+        if (last) break;
+        start = end;
+    }
+    return out;
+}
+
+QByteArray MailMessageFilter::dotUnstuff(const QByteArray &body)
+{
+    QByteArray out;
+    out.reserve(body.size());
+    int start = 0;
+    while (start <= body.size()) {
+        int nl = body.indexOf('\n', start);
+        const bool last = (nl < 0);
+        const int end = last ? body.size() : nl + 1;
+        QByteArray line = body.mid(start, end - start);
+        if (line.startsWith('.')) line = line.mid(1);
+        out += line;
+        if (last) break;
+        start = end;
+    }
+    return out;
+}

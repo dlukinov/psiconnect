@@ -46,6 +46,14 @@ void InternetShareManager::setPasswordPrompt(std::function<QString(const QString
     m_passwordPrompt = std::move(fn);
 }
 
+void InternetShareManager::setMailRedirect(quint16 tcpPort, quint16 udpPort,
+                                           const QList<int> &dports)
+{
+    m_mailTcpPort = tcpPort;
+    m_mailUdpPort = udpPort;
+    m_mailDports  = dports;
+}
+
 // ── Parameter resolution ────────────────────────────────────────────────────
 
 InternetShareManager::Params InternetShareManager::resolveParams(PdaProfile *profile) const
@@ -344,7 +352,10 @@ bool InternetShareManager::applyNatRules()
               + QStringList{ QStringLiteral("-j"), QStringLiteral("ACCEPT") } },
     };
 
-    for (const IptRule &r : rules) {
+    QVector<IptRule> allRules = rules;
+    allRules += mailRedirectRules();
+
+    for (const IptRule &r : allRules) {
         // Insert (-I) rather than append so our ACCEPT rules take precedence over a
         // restrictive FORWARD policy or an earlier REJECT (common with ufw/Docker).
         QStringList args{ QStringLiteral("iptables") };
@@ -361,6 +372,57 @@ bool InternetShareManager::applyNatRules()
         saveState();
     }
     return true;
+}
+
+QVector<InternetShareManager::IptRule> InternetShareManager::mailRedirectRules() const
+{
+    QVector<IptRule> rules;
+    if (m_mailTcpPort == 0 || m_mailDports.isEmpty())
+        return rules;
+
+    const QStringList tagged{ QStringLiteral("-m"), QStringLiteral("comment"),
+                              QStringLiteral("--comment"), kRuleTag };
+    const QString tcp = QString::number(m_mailTcpPort);
+
+    QStringList dports;
+    for (int p : m_mailDports)
+        dports << QString::number(p);
+
+    // Redirect the device's mail connections to the local interceptor. multiport
+    // lets one rule cover the whole standard mail set (and any custom ports).
+    rules.append({ { QStringLiteral("-t"), QStringLiteral("nat") }, QStringLiteral("PREROUTING"),
+        QStringList{ QStringLiteral("-i"), QStringLiteral("ppp+"),
+                     QStringLiteral("-p"), QStringLiteral("tcp"),
+                     QStringLiteral("-m"), QStringLiteral("multiport"),
+                     QStringLiteral("--dports"), dports.join(QLatin1Char(',')) } + tagged
+            + QStringList{ QStringLiteral("-j"), QStringLiteral("REDIRECT"),
+                           QStringLiteral("--to-ports"), tcp } });
+
+    // A REDIRECT lands in INPUT on the local host, which a restrictive policy
+    // (ufw/Docker) may drop — explicitly accept the interceptor's port.
+    rules.append({ {}, QStringLiteral("INPUT"),
+        QStringList{ QStringLiteral("-i"), QStringLiteral("ppp+"),
+                     QStringLiteral("-p"), QStringLiteral("tcp"),
+                     QStringLiteral("--dport"), tcp } + tagged
+            + QStringList{ QStringLiteral("-j"), QStringLiteral("ACCEPT") } });
+
+    // Same treatment for DNS, redirected so names can be learned for TLS/SNI.
+    if (m_mailUdpPort != 0) {
+        const QString udp = QString::number(m_mailUdpPort);
+        rules.append({ { QStringLiteral("-t"), QStringLiteral("nat") }, QStringLiteral("PREROUTING"),
+            QStringList{ QStringLiteral("-i"), QStringLiteral("ppp+"),
+                         QStringLiteral("-p"), QStringLiteral("udp"),
+                         QStringLiteral("--dport"), QStringLiteral("53") } + tagged
+                + QStringList{ QStringLiteral("-j"), QStringLiteral("REDIRECT"),
+                               QStringLiteral("--to-ports"), udp } });
+        rules.append({ {}, QStringLiteral("INPUT"),
+            QStringList{ QStringLiteral("-i"), QStringLiteral("ppp+"),
+                         QStringLiteral("-p"), QStringLiteral("udp"),
+                         QStringLiteral("--dport"), udp } + tagged
+                + QStringList{ QStringLiteral("-j"), QStringLiteral("ACCEPT") } });
+    }
+
+    return rules;
 }
 
 void InternetShareManager::teardownPrivileged()

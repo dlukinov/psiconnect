@@ -23,7 +23,7 @@ PsiConnect is a modern Linux replacement for the old PsiWin application: connect
 | EPOC (Series 5 / Revo / netBook) support | ✅ |
 | Auto-detect Psion on serial port | ✅ |
 | Share the desktop's Internet with the device (PPP + NAT over the cable) | ✅ |
-| Mail relay — modern TLS for the device's SMTP/POP3 client | ✅ |
+| Mail — modern TLS for the device's SMTP/POP3/IMAP client (auto, any number of accounts) | ✅ |
 
 ## Organizer
 
@@ -181,33 +181,64 @@ Opera on Psion ──HTTP/1.0──► PsiConnect proxy ──TLS 1.2/1.3 (OpenS
   modern sites still won't render fully — nothing can fix that at a proxy — but a great
   deal of the plain web becomes reachable.
 
-### Mail relay (SMTP/POP3 over TLS)
+### Mail (SMTP/POP3/IMAP over TLS)
 
 The device's built-in mail client has the same problem as its browser: no usable
-TLS, so it can't talk to any current mail server. The Internet page runs two
-**transparent relays** that listen in plaintext on the PPP side and do the TLS
-to the real server on the PC.
+TLS, so it can't talk to any current mail server. And it holds several accounts on
+different providers, so a single configured relay would be no use. Instead PsiConnect
+**intercepts** the device's mail connections and adds the TLS itself — for any number
+of accounts, with nothing to configure per account.
 
 ```
-Psion mail client ──plain POP3/SMTP──► PsiConnect relay ──TLS 1.2/1.3──► pop/smtp.example.net
+Psion mail client ──plain──► PPP ──REDIRECT──► PsiConnect ──TLS 1.2/1.3──► the real server
+   pop.provider-a:110                              │  learns the destination from the
+   smtp.provider-b:587                             │  socket (SO_ORIGINAL_DST) and the
+   imap.provider-c:143                             ▼  server name from the device's DNS
 ```
 
-- Configure the upstream **incoming (POP3)** and **outgoing (SMTP)** host, port and
-  TLS mode right on the Internet page. Both modes are supported: **implicit TLS**
-  (995/465) and **STARTTLS** (110/587, tick the STARTTLS box).
-- The relays listen on high ports (default **1110** POP3, **1025** SMTP), so unlike
-  PPP/NAT sharing this needs **no root**.
-- On the Psion, point the mail account at `10.0.0.1` with those port numbers and set
-  security/SSL to **off** — the plaintext hop is the local cable, the encrypted hop is
-  PsiConnect→server.
+- **Nothing to set up in the app.** While Internet sharing is active, the share's
+  iptables rules redirect the device's mail (and DNS) traffic on the PPP link into
+  PsiConnect. It recovers each connection's original destination from the socket and
+  the server's name from the device's own DNS lookup, then dials the real server with
+  modern TLS (SNI and certificate verification work normally).
+- On the Psion, set up **each account as normal** — its **real** incoming/outgoing
+  server names and the **standard** ports (POP3 110, IMAP 143, SMTP 587/25) — but set
+  **Security / SSL to Off**. PsiConnect adds the encryption; the plaintext hop is only
+  the local cable.
+- Both TLS styles are handled automatically: connections to **995/993/465** are relayed
+  straight into implicit TLS, and **110/143/25/587** are upgraded with `STLS`/`STARTTLS`.
+  If a server offers no TLS at all, PsiConnect retries on the matching secure port and
+  finally falls back to a plain relay, so legacy and LAN servers still work.
 - **Credentials never touch PsiConnect.** The relay is byte-transparent: the Psion
-  sends `USER`/`PASS` through the tunnel and the server answers. That also means
-  the account must still allow old-style password login — no tunnel can substitute
-  for an auth method the provider has disabled.
+  sends `USER`/`PASS`/`AUTH` through the tunnel and the server answers. The account
+  must still allow whatever login the provider offers — no tunnel can substitute for
+  an auth method the provider has disabled.
 - Server certificates are verified; a bad certificate fails the session rather than
-  being silently ignored.
-- Starts automatically with the share once the upstream hosts are set, and stops
-  with it (the relays are only reachable over the PPP link anyway).
+  being silently ignored. (If the device connected by literal IP so no name was
+  learned, the certificate chain is still verified but the name check is relaxed, and
+  the Activity log says so.)
+- The Internet page shows a **live table** of intercepted sessions (server, protocol,
+  security used, bytes). The whole feature needs **no root** beyond the share itself —
+  the listeners bind high ports. It can be turned off, and the intercepted port list is
+  editable for accounts on nonstandard ports.
+
+**Message slimming.** Modern mail is far too heavy for a Psion — the client pulls each
+whole message into RAM before it can do anything with it, so one fat message reports
+"out of memory". With slimming on (default), each fetched POP3 message is rewritten on
+the desktop first:
+
+- a `multipart/alternative` keeps its **plain-text** part and drops the HTML twin
+  (lossless, and usually the biggest win);
+- an **HTML-only** body is rendered down to plain text;
+- **attachments** (and inline images) over a size cap — default **50 KB**, editable —
+  are replaced with a short `[attachment removed: name, size]` note;
+- text is recoded to the device's 8-bit code page.
+
+Only the delivered copy is slimmed; the **server's copy is untouched**, so "leave mail
+on server" preserves the originals (attachment stripping is why that matters). In
+testing a 166 KB message arrives as well under 1 KB. The Internet page reports the
+bytes saved. Slimming applies to **POP3** fetches; IMAP/SMTP still get TLS but are not
+rewritten.
 
 ## Requirements
 

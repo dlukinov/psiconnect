@@ -7,7 +7,8 @@ class ProfileManager;
 class ConnectionManager;
 class InternetShareManager;
 class TranscodingProxy;
-class TlsRelay;
+class MailInterceptor;
+class DnsSniffer;
 class DeviceDetector;
 class AppLibrary;
 class PdaProfile;
@@ -76,8 +77,8 @@ private:
     ConnectionManager *m_connectionManager;
     InternetShareManager *m_shareManager;
     TranscodingProxy  *m_proxy;
-    TlsRelay          *m_pop3Relay;
-    TlsRelay          *m_smtpRelay;
+    MailInterceptor   *m_mailInterceptor;
+    DnsSniffer        *m_dnsSniffer;
     DeviceDetector    *m_deviceDetector;
     AppLibrary        *m_appLibrary;
 

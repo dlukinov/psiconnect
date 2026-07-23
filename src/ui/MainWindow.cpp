@@ -13,7 +13,8 @@
 #include "core/ConnectionManager.h"
 #include "core/InternetShareManager.h"
 #include "core/TranscodingProxy.h"
-#include "core/TlsRelay.h"
+#include "core/MailInterceptor.h"
+#include "core/DnsSniffer.h"
 #include "core/DeviceDetector.h"
 #include "core/AppLibrary.h"
 #include "core/AppSettings.h"
@@ -42,8 +43,8 @@ MainWindow::MainWindow(QWidget *parent)
     , m_connectionManager(new ConnectionManager(this))
     , m_shareManager(new InternetShareManager(m_connectionManager, this))
     , m_proxy(new TranscodingProxy(this))
-    , m_pop3Relay(new TlsRelay(this))
-    , m_smtpRelay(new TlsRelay(this))
+    , m_mailInterceptor(new MailInterceptor(this))
+    , m_dnsSniffer(new DnsSniffer(this))
     , m_deviceDetector(new DeviceDetector(this))
     , m_appLibrary(new AppLibrary(this))
 {
@@ -52,8 +53,7 @@ MainWindow::MainWindow(QWidget *parent)
     setMinimumSize(900, 600);
     resize(1100, 700);
 
-    m_pop3Relay->setLabel(tr("POP3"));
-    m_smtpRelay->setLabel(tr("SMTP"));
+    m_mailInterceptor->setDnsSniffer(m_dnsSniffer);
 
     m_profileManager->load();
     m_appLibrary->load();
@@ -75,8 +75,8 @@ MainWindow::~MainWindow() = default;
 
 void MainWindow::forceDisconnect()
 {
-    m_pop3Relay->stop();
-    m_smtpRelay->stop();
+    m_mailInterceptor->stop();
+    m_dnsSniffer->stop();
     m_shareManager->shutdownCleanup();
     m_connectionManager->disconnectDevice();
 }
@@ -134,7 +134,7 @@ void MainWindow::setupUi()
     m_logsWidget        = new LogsWidget(m_stack);
     m_shareWidget       = new InternetShareWidget(m_connectionManager,
                                                   m_shareManager, m_proxy,
-                                                  m_pop3Relay, m_smtpRelay, m_stack);
+                                                  m_mailInterceptor, m_stack);
 
     m_stack->addWidget(m_dashboardWidget);
     m_stack->addWidget(m_shareWidget);
@@ -343,13 +343,46 @@ void MainWindow::connectBackend()
         statusBar()->showMessage(tr("Error: %1").arg(msg), 5000);
     });
 
+    // Mail interception: bring up the local listeners and register the redirect
+    // ports *before* the share adds its iptables rules. shareStarting() is emitted
+    // at the very start of startShare(), synchronously, so this runs first.
+    connect(m_shareManager, &InternetShareManager::shareStarting, this, [this]() {
+        if (!AppSettings::mailInterceptEnabled()) {
+            m_shareManager->setMailRedirect(0, 0, {});
+            return;
+        }
+        const QString dns = m_shareManager->resolveParams(
+            m_dashboardWidget->selectedProfile()).dns;
+        m_dnsSniffer->setResolver(dns);
+
+        MailMessageFilter::Options fo;
+        fo.stripHtml = AppSettings::mailStripHtml();
+        fo.stripAttachmentsOverKb = AppSettings::mailStripAttachmentsOverKb();
+        fo.targetCharset = AppSettings::proxyCharset().toLatin1();   // the device code page
+        m_mailInterceptor->setSlimming(AppSettings::mailSlimMessages(), fo);
+
+        const bool mailUp = m_mailInterceptor->start();
+        const bool dnsUp  = m_dnsSniffer->start();
+        if (mailUp && dnsUp) {
+            m_shareManager->setMailRedirect(m_mailInterceptor->port(),
+                                            m_dnsSniffer->port(),
+                                            AppSettings::mailInterceptPorts());
+        } else {
+            m_shareManager->setMailRedirect(0, 0, {});   // don't redirect into nothing
+        }
+    });
+
     // The Internet page is available only while a share is running (or starting).
     connect(m_shareManager, &InternetShareManager::shareStarting, this,
             [this]() { updateInternetAvailability(true); });
     connect(m_shareManager, &InternetShareManager::shareActive, this,
             [this]() { updateInternetAvailability(true); });
-    connect(m_shareManager, &InternetShareManager::shareStopped, this,
-            [this]() { updateInternetAvailability(m_shareManager->hasLeftovers()); });
+    connect(m_shareManager, &InternetShareManager::shareStopped, this, [this]() {
+        // The listeners are only reachable over the now-gone PPP link.
+        m_mailInterceptor->stop();
+        m_dnsSniffer->stop();
+        updateInternetAvailability(m_shareManager->hasLeftovers());
+    });
     connect(m_shareManager, &InternetShareManager::errorOccurred, this,
             [this](const QString &msg) {
         statusBar()->showMessage(tr("Internet sharing: %1").arg(msg), 6000);

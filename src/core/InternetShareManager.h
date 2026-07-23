@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QList>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -58,6 +59,17 @@ public:
     bool hasLeftovers() const;
 
     /**
+     * Redirect the device's mail (and DNS, for name learning) traffic on the PPP
+     * link into locally-listening ports, so the mail interceptor can TLS-upgrade
+     * each connection. Set before startShare(); pass tcpPort 0 to disable.
+     *
+     * @param tcpPort  local port the mail interceptor listens on
+     * @param udpPort  local port the DNS sniffer listens on
+     * @param dports   original destination TCP ports to intercept (e.g. 110, 587)
+     */
+    void setMailRedirect(quint16 tcpPort, quint16 udpPort, const QList<int> &dports);
+
+    /**
      * Supply a GUI password prompt used when sudo needs a password and no askpass
      * is configured. The callback receives a prompt string and an ok-flag to set
      * false on cancel, and returns the entered password. Set by the UI layer to
@@ -105,6 +117,8 @@ private:
     // Orchestration steps.
     Elevation ensureElevated();
     bool      applyNatRules();
+    /** The extra REDIRECT/ACCEPT rules for mail interception (empty if disabled). */
+    QVector<IptRule> mailRedirectRules() const;
     bool      startPppd();
     void      killPppd(bool force);
     void      cleanupPppd();
@@ -148,4 +162,9 @@ private:
     ShareState         m_state;
     bool               m_active{false};
     bool               m_stopping{false};
+
+    // Mail interception redirect (0 tcp port = disabled). Set via setMailRedirect().
+    quint16            m_mailTcpPort{0};
+    quint16            m_mailUdpPort{0};
+    QList<int>         m_mailDports;
 };
