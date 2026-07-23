@@ -598,20 +598,23 @@ void MailInterceptor::pumpProbe(Session *s, const QByteArray &data)
             pos = nl + 1;
             if (line.trimmed() != ".") { s->probeBody += line; continue; }
 
-            // End of this TOP reply — decide whether the message is within the window.
+            // End of this TOP reply — is this message within the age window? Binary
+            // search for the leftmost message that is, so a large mailbox costs
+            // ~log2(N) probes instead of one per recent message.
             const QDateTime date = parseMailDate(s->probeBody);
             const bool recent = !date.isValid() || !s->cutoff.isValid()
                                 || date >= s->cutoff;
             s->inProbeMulti = false;
             s->probeBody.clear();
-            if (recent) {
-                s->probeK--;
-                if (s->probeK <= s->offsetCount || s->probeK < 1)
-                    finalizeWindow(s, s->offsetCount);   // recent all the way down
-                else
-                    s->up->write("TOP " + QByteArray::number(s->probeK) + " 0\r\n");
+            if (recent) { s->probeCand = s->probeK; s->probeHi = s->probeK - 1; }
+            else        { s->probeLo = s->probeK + 1; }
+
+            if (s->probeLo > s->probeHi) {
+                // probeCand is the leftmost in-window message (serverCount+1 if none).
+                finalizeWindow(s, qMax(s->offsetCount, s->probeCand - 1));
             } else {
-                finalizeWindow(s, qMax(s->offsetCount, s->probeK));
+                s->probeK = (s->probeLo + s->probeHi) / 2;
+                s->up->write("TOP " + QByteArray::number(s->probeK) + " 0\r\n");
             }
             continue;
         }
@@ -629,7 +632,12 @@ void MailInterceptor::pumpProbe(Session *s, const QByteArray &data)
                 s->offsetCount = m_limitCount > 0
                                      ? qMax(0, s->serverCount - m_limitCount) : 0;
                 if (m_limitDays > 0 && s->serverCount > s->offsetCount) {
-                    s->probeK = s->serverCount;
+                    // Binary-search the age boundary in (offsetCount, serverCount], so
+                    // the count limit also bounds how deep we look.
+                    s->probeLo = s->offsetCount + 1;
+                    s->probeHi = s->serverCount;
+                    s->probeCand = s->serverCount + 1;   // sentinel: none within window
+                    s->probeK = (s->probeLo + s->probeHi) / 2;
                     s->winPhase = WinPhase::ProbingTop;
                     s->inProbeMulti = false;
                     s->probeBody.clear();

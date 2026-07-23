@@ -166,6 +166,9 @@ private:
         int        serverCount{0};     ///< N, the real mailbox size
         int        offsetCount{0};     ///< offset from the count limit
         int        probeK{0};          ///< message currently being TOP-probed
+        int        probeLo{0};         ///< binary-search bounds for the age boundary
+        int        probeHi{0};
+        int        probeCand{0};       ///< leftmost message found within the window
         bool       inProbeMulti{false};///< inside a TOP reply body
         QByteArray probeBody;          ///< accumulated TOP headers
         QDateTime  cutoff;             ///< messages older than this are hidden
