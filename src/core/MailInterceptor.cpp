@@ -26,6 +26,35 @@ bool isImplicitPort(quint16 port)
     return port == 465 || port == 993 || port == 995;
 }
 
+QString humanBytes(qint64 n)
+{
+    if (n >= 1024 * 1024)
+        return QString::number(n / (1024.0 * 1024.0), 'f', 1) + QStringLiteral(" MB");
+    if (n >= 1024)
+        return QString::number(n / 1024.0, 'f', 1) + QStringLiteral(" KB");
+    return QString::number(n) + QStringLiteral(" B");
+}
+
+// Number of message lines in a POP3 LIST/UIDL body (the dot terminator excluded).
+int countListLines(const QByteArray &body)
+{
+    int n = 0;
+    for (const QByteArray &line : body.split('\n'))
+        if (!line.trimmed().isEmpty()) ++n;
+    return n;
+}
+
+// Sum the octet counts a LIST body reports (each line is "<num> <octets>").
+qint64 sumListSizes(const QByteArray &body)
+{
+    qint64 total = 0;
+    for (const QByteArray &line : body.split('\n')) {
+        const QList<QByteArray> f = line.trimmed().split(' ');
+        if (f.size() >= 2) total += f.at(1).toLongLong();
+    }
+    return total;
+}
+
 // The already-encrypted twin of a plaintext mail port, to retry on when the
 // server turns out not to offer STARTTLS.
 quint16 siblingSecurePort(quint16 port)
@@ -106,6 +135,7 @@ void MailInterceptor::resetStats()
     m_bytesToDevice = 0;
     m_bytesFromDevice = 0;
     m_bytesSaved = 0;
+    m_messages = 0;
     m_sessionCount = 0;
     emit statsChanged();
 }
@@ -368,9 +398,11 @@ void MailInterceptor::trackPopCommands(Session *s, const QByteArray &data)
         pos = nl + 1;
 
         const QByteArray t = line.trimmed();
+        if (t.isEmpty()) continue;
         const int sp = t.indexOf(' ');
         const QByteArray verb = (sp < 0 ? t : t.left(sp)).toUpper();
-        const bool hasArg = sp >= 0 && !t.mid(sp + 1).trimmed().isEmpty();
+        const QByteArray arg  = sp < 0 ? QByteArray() : t.mid(sp + 1).trimmed();
+        const bool hasArg = !arg.isEmpty();
 
         PopReply kind = PopReply::Single;
         if (verb == "RETR")      kind = PopReply::Retr;
@@ -378,7 +410,11 @@ void MailInterceptor::trackPopCommands(Session *s, const QByteArray &data)
         else if (verb == "CAPA") kind = PopReply::Multi;
         else if (verb == "LIST" || verb == "UIDL")
             kind = hasArg ? PopReply::Single : PopReply::Multi;
-        s->cmdQueue.append(kind);
+        s->cmdQueue.append({ kind, verb });
+
+        // PASS carries the password, so never log its argument.
+        emit logLine(tr("Mail ← device: %1")
+                         .arg(QString::fromLatin1(verb == "PASS" ? verb : t)));
     }
     s->cmdBuf.remove(0, pos);   // keep only the trailing partial line
 }
@@ -404,20 +440,34 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
             // Terminator reached — emit the (possibly slimmed) reply.
             QByteArray out;
             if (s->filterThis) {
+                const int original = s->multiBody.size();
                 qint64 saved = 0;
                 const QByteArray raw = MailMessageFilter::dotUnstuff(s->multiBody);
                 const QByteArray slim = MailMessageFilter::slim(raw, m_filterOpts, &saved);
                 out = s->statusLine + MailMessageFilter::dotStuff(slim) + ".\r\n";
-                if (saved > 0) {
-                    m_bytesSaved += saved;
-                    emit logLine(tr("Mail: slimmed a message from %1, saving %2")
-                                     .arg(target(s), QString::number(saved) + " bytes"));
-                }
+                s->messages++;
+                m_messages++;
+                if (saved > 0) m_bytesSaved += saved;
+                emit logLine(tr("Mail → device: message %1 — %2 delivered (was %3, saved %4)")
+                                 .arg(QString::number(s->messages),
+                                      humanBytes(out.size()),
+                                      humanBytes(original),
+                                      humanBytes(saved)));
             } else {
                 out = s->statusLine + s->multiBody + ".\r\n";
+                // LIST/UIDL without an argument enumerate the whole mailbox — this is
+                // the total the device weighs against its free memory, so surface it.
+                if (s->currentVerb == "LIST" || s->currentVerb == "UIDL")
+                    emit logLine(tr("Mail → device: %1 lists %2 message(s), %3 total%4")
+                                     .arg(QString::fromLatin1(s->currentVerb),
+                                          QString::number(countListLines(s->multiBody)),
+                                          humanBytes(sumListSizes(s->multiBody)),
+                                          s->currentVerb == "UIDL" ? tr(" (sizes n/a)")
+                                                                   : QString()));
             }
             s->inMultiline = false;
             s->filterThis = false;
+            s->currentVerb.clear();
             s->statusLine.clear();
             s->multiBody.clear();
             toDevice(s, out);
@@ -431,14 +481,28 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
 
         // Match this reply to the command that produced it. A multiline reply only
         // follows a "+OK"; an "-ERR" (or a single-line command) is one line.
-        const PopReply kind = s->cmdQueue.isEmpty() ? PopReply::Single
-                                                    : s->cmdQueue.takeFirst();
-        if (line.startsWith("+OK") && (kind == PopReply::Multi || kind == PopReply::Retr)) {
+        const PopCmd cmd = s->cmdQueue.isEmpty() ? PopCmd{ PopReply::Single, QByteArray() }
+                                                 : s->cmdQueue.takeFirst();
+        if (line.startsWith("+OK") && (cmd.kind == PopReply::Multi || cmd.kind == PopReply::Retr)) {
             s->inMultiline = true;
-            s->filterThis = (kind == PopReply::Retr);
+            s->filterThis = (cmd.kind == PopReply::Retr);
+            s->currentVerb = cmd.verb;
             s->statusLine = line;
             s->multiBody.clear();
             continue;
+        }
+
+        // STAT answers "+OK <count> <total-octets>" — the mailbox size the device
+        // pre-checks against its RAM. Log it: this is where "not enough memory" is
+        // usually decided, and we still report the *original* (un-slimmed) totals.
+        if (cmd.verb == "STAT" && line.startsWith("+OK")) {
+            const QByteArray body = line.trimmed().mid(3).trimmed();
+            const QList<QByteArray> f = body.split(' ');
+            if (f.size() >= 2)
+                emit logLine(tr("Mail → device: STAT says %1 message(s), %2 total "
+                                "(original size — the device weighs this against free RAM)")
+                                 .arg(QString::fromLatin1(f.at(0)),
+                                      humanBytes(f.at(1).toLongLong())));
         }
         toDevice(s, line);
     }
@@ -598,6 +662,10 @@ void MailInterceptor::closeSession(Session *s)
     s->client->disconnect(this);
     s->client->abort();
     s->client->deleteLater();
+
+    if (s->protocol == Protocol::Pop3 && m_slim)
+        emit logLine(tr("Mail: session with %1 closed — delivered %2 message(s)")
+                         .arg(target(s), QString::number(s->messages)));
 
     publish(s, false);
     delete s;

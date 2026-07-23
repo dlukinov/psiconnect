@@ -62,6 +62,7 @@ public:
     qint64 bytesToDevice() const { return m_bytesToDevice; }
     qint64 bytesFromDevice() const { return m_bytesFromDevice; }
     qint64 bytesSaved() const { return m_bytesSaved; }
+    int    messagesDelivered() const { return m_messages; }
     int    sessionsServed() const { return m_sessionCount; }
     void   resetStats();
 
@@ -98,6 +99,8 @@ private:
     // What kind of POP3 reply a sent command produces, so the downstream parser
     // knows where a reply ends and which one to slim.
     enum class PopReply { Single, Multi, Retr };
+    // One outstanding device command, kept so its reply can be framed and logged.
+    struct PopCmd { PopReply kind; QByteArray verb; };
 
     struct Session {
         int          id{0};
@@ -118,10 +121,12 @@ private:
 
         // POP3 message-slimming state (only used when slimming is active).
         QByteArray        cmdBuf;      ///< partial device command line
-        QList<PopReply>   cmdQueue;    ///< reply kind expected per outstanding command
+        QList<PopCmd>     cmdQueue;    ///< outstanding commands awaiting replies
         QByteArray        downBuf;     ///< server bytes awaiting POP3 framing
         bool              inMultiline{false};
         bool              filterThis{false};
+        QByteArray        currentVerb; ///< verb of the reply being framed (for logging)
+        int               messages{0}; ///< RETR replies delivered on this session
         QByteArray        statusLine;  ///< the "+OK" line of the current multiline reply
         QByteArray        multiBody;   ///< accumulated dot-stuffed body of a RETR reply
     };
@@ -159,6 +164,7 @@ private:
     qint64 m_bytesToDevice{0};
     qint64 m_bytesFromDevice{0};
     qint64 m_bytesSaved{0};
+    int    m_messages{0};      ///< total RETR messages delivered to the device
     int    m_sessionCount{0};
     int    m_nextId{1};
 };

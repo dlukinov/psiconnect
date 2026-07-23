@@ -572,11 +572,13 @@ void InternetShareWidget::updateMailControls()
 void InternetShareWidget::updateMailStats()
 {
     const int sessions  = m_mail->sessionsServed();
+    const int messages  = m_mail->messagesDelivered();
     const quint64 toDev   = quint64(m_mail->bytesToDevice());
     const quint64 fromDev = quint64(m_mail->bytesFromDevice());
     const quint64 saved   = quint64(m_mail->bytesSaved());
-    QString text = tr("Sessions: %1 · To device: %2 · From device: %3")
-                       .arg(sessions).arg(humanBytes(toDev), humanBytes(fromDev));
+    QString text = tr("Sessions: %1 · Messages: %2 · To device: %3 · From device: %4")
+                       .arg(sessions).arg(messages)
+                       .arg(humanBytes(toDev), humanBytes(fromDev));
     if (saved > 0)
         text += tr(" · Saved by slimming: %1").arg(humanBytes(saved));
     m_mailStats->setText(text);
