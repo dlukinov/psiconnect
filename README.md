@@ -250,6 +250,18 @@ reply reports the real slimmed size. Clients read each message to its end-of-mes
 marker regardless, so capping the advertised size never truncates anything. The Activity
 log shows the reported vs. real totals so it's clear what the device is being told.
 
+**Download window (limit how much mail the device sees).** The Psion's client can't ask
+for "only recent" or "only the newest" mail, so PsiConnect can. Set a **count** ("only
+download the newest N messages") and/or an **age** ("from the last N days"); the device
+then sees a small mailbox containing just the newest slice, renumbered from 1. Hidden
+messages stay on the server and reappear if you widen the window. The count limit is free
+(POP3 already reports the total); the age limit makes PsiConnect peek at each message's
+`Date:` header on the fast link to the server — no credentials needed, it rides the
+device's own login. If the server doesn't support `TOP`, the age limit is skipped and the
+count limit still applies. Real message UIDs pass through unchanged, so "leave mail on
+server" and re-fetch keep working. Defaults: **last 30 days** on, no count limit; both
+editable, and the applied window is shown in the Activity log. Applies to POP3.
+
 ## Requirements
 
 ### Runtime

@@ -27,6 +27,8 @@ const QString kKeyMailSlim           = QStringLiteral("mail/slimMessages");
 const QString kKeyMailStripHtml      = QStringLiteral("mail/stripHtml");
 const QString kKeyMailStripAttachKb  = QStringLiteral("mail/stripAttachmentsOverKb");
 const QString kKeyMailSizeCeilingKb  = QStringLiteral("mail/reportedSizeCeilingKb");
+const QString kKeyMailLimitCount     = QStringLiteral("mail/limitCount");
+const QString kKeyMailLimitDays      = QStringLiteral("mail/limitDays");
 
 // Return a trimmed string setting, substituting a fallback when unset/blank.
 QString stringSetting(const QString &key, const QString &fallback)
@@ -312,4 +314,30 @@ void AppSettings::setMailReportedSizeCeilingKb(int kb)
 {
     QSettings s;
     s.setValue(kKeyMailSizeCeilingKb, kb < 0 ? 0 : kb);
+}
+
+int AppSettings::mailLimitCount()
+{
+    QSettings s;
+    const int n = s.value(kKeyMailLimitCount, 0).toInt();
+    return n < 0 ? 0 : n;
+}
+
+void AppSettings::setMailLimitCount(int count)
+{
+    QSettings s;
+    s.setValue(kKeyMailLimitCount, count < 0 ? 0 : count);
+}
+
+int AppSettings::mailLimitDays()
+{
+    QSettings s;
+    const int d = s.value(kKeyMailLimitDays, 30).toInt();
+    return d < 0 ? 0 : d;
+}
+
+void AppSettings::setMailLimitDays(int days)
+{
+    QSettings s;
+    s.setValue(kKeyMailLimitDays, days < 0 ? 0 : days);
 }

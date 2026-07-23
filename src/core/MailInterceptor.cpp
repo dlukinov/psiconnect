@@ -80,6 +80,60 @@ QByteArray rewriteFirstCount(const QByteArray &okLine, qint64 newVal)
     return t.join(' ') + eol;
 }
 
+// Drop LIST/UIDL lines for messages at or below `offset` and renumber the rest by
+// subtracting it, so the device sees a contiguous mailbox 1..(N−offset). The rest
+// of each line (the size for LIST, the UID for UIDL) is preserved verbatim.
+QByteArray filterRenumberList(const QByteArray &body, int offset)
+{
+    if (offset <= 0) return body;
+    QByteArray out;
+    int pos = 0;
+    while (pos <= body.size()) {
+        const int nl = body.indexOf('\n', pos);
+        const bool last = (nl < 0);
+        const int end = last ? body.size() : nl + 1;
+        QByteArray core, eol;
+        splitEol(body.mid(pos, end - pos), &core, &eol);
+        if (!core.isEmpty()) {
+            const int sp = core.indexOf(' ');
+            const QByteArray numTok = sp < 0 ? core : core.left(sp);
+            const QByteArray rest   = sp < 0 ? QByteArray() : core.mid(sp);
+            bool ok = false;
+            const int num = numTok.toInt(&ok);
+            if (ok) {
+                if (num > offset)
+                    out += QByteArray::number(num - offset) + rest + eol;
+                // else: drop this (hidden) message.
+            } else {
+                out += core + eol;   // not a numbered line — leave it
+            }
+        } else if (!eol.isEmpty()) {
+            out += eol;
+        }
+        if (last) break;
+        pos = end;
+    }
+    return out;
+}
+
+// The Date: header of a message, parsed from a TOP header block. Invalid if absent
+// or unparseable (the caller treats that as "recent" — safer to show than hide).
+QDateTime parseMailDate(const QByteArray &headers)
+{
+    for (const QByteArray &raw : headers.split('\n')) {
+        QByteArray line = raw;
+        if (line.endsWith('\r')) line.chop(1);
+        if (line.left(5).toLower() != "date:") continue;
+        QString v = QString::fromLatin1(line.mid(5).trimmed());
+        // Some senders append " (UTC)" or a zone name in parentheses — drop it.
+        const int paren = v.indexOf('(');
+        if (paren > 0) v = v.left(paren).trimmed();
+        QDateTime dt = QDateTime::fromString(v, Qt::RFC2822Date);
+        return dt;   // invalid if the format wasn't recognised
+    }
+    return QDateTime();
+}
+
 // Cap the octet field of every "<num> <octets>" line in a LIST body.
 QByteArray capListBody(const QByteArray &body, int ceiling)
 {
@@ -198,6 +252,12 @@ void MailInterceptor::setSlimming(bool on, const MailMessageFilter::Options &opt
     m_filterOpts = opt;
 }
 
+bool MailInterceptor::mediatePop3(const Session *s) const
+{
+    return (m_slim || m_limitCount > 0 || m_limitDays > 0)
+           && s->protocol == Protocol::Pop3;
+}
+
 bool MailInterceptor::start()
 {
     if (m_server) return true;
@@ -283,6 +343,8 @@ void MailInterceptor::adopt(qintptr descriptor, const QHostAddress &dest, quint1
     s->destPort = destPort;
     s->protocol = protocolForPort(destPort);
     s->host     = m_dns ? m_dns->hostFor(dest) : QString();
+    if (s->protocol == Protocol::Pop3 && (m_limitCount > 0 || m_limitDays > 0))
+        s->winPhase = WinPhase::NeedProbe;
     m_byClient.insert(client, s);
     ++m_sessionCount;
 
@@ -367,9 +429,8 @@ void MailInterceptor::connectUpstream(Session *s, quint16 upPort, Security mode)
 
     if (mode == Security::Plaintext) {
         connect(up, &QAbstractSocket::connected, this, [this, s, up]() {
-            if (s->up != up || s->pending.isEmpty()) return;
-            up->write(s->pending);
-            s->pending.clear();
+            if (s->up != up) return;
+            flushToUpstream(s);
         });
     }
     publish(s);
@@ -408,11 +469,6 @@ void MailInterceptor::onClientReadyRead(Session *s)
     m_bytesFromDevice += data.size();
     s->bytes += data.size();
 
-    // When slimming, watch the device's POP3 commands so the downstream parser
-    // knows how to frame each reply and which one is a RETR to slim.
-    if (m_slim && s->protocol == Protocol::Pop3)
-        trackPopCommands(s, data);
-
     // Until the upstream leg is usable, hold the device's bytes back so nothing
     // of the session can leak in the clear mid-negotiation.
     const bool ready = s->up
@@ -420,13 +476,28 @@ void MailInterceptor::onClientReadyRead(Session *s)
                                                : s->up->isEncrypted())
         && s->handshake == Handshake::None;
 
-    if (ready)
-        s->up->write(data);
-    else
-        s->pending += data;
+    if (!ready) {
+        s->pending += data;   // flushed by flushToUpstream() once ready
+    } else if (mediatePop3(s)) {
+        // Parse and forward the device's POP3 commands (framing, number windowing).
+        feedDeviceCommands(s, data);
+    } else {
+        s->up->write(data);   // other protocols / no mediation: straight relay
+    }
 
     publish(s);
     emit statsChanged();
+}
+
+void MailInterceptor::flushToUpstream(Session *s)
+{
+    if (s->pending.isEmpty()) return;
+    const QByteArray held = s->pending;
+    s->pending.clear();
+    if (mediatePop3(s))
+        feedDeviceCommands(s, held);
+    else
+        s->up->write(held);
 }
 
 void MailInterceptor::toDevice(Session *s, const QByteArray &bytes)
@@ -439,7 +510,7 @@ void MailInterceptor::toDevice(Session *s, const QByteArray &bytes)
     emit statsChanged();
 }
 
-void MailInterceptor::trackPopCommands(Session *s, const QByteArray &data)
+void MailInterceptor::feedDeviceCommands(Session *s, const QByteArray &data)
 {
     s->cmdBuf += data;
     int pos = 0;
@@ -447,14 +518,26 @@ void MailInterceptor::trackPopCommands(Session *s, const QByteArray &data)
         const int nl = s->cmdBuf.indexOf('\n', pos);
         if (nl < 0) break;
         const QByteArray line = s->cmdBuf.mid(pos, nl + 1 - pos);
-        pos = nl + 1;
 
         const QByteArray t = line.trimmed();
-        if (t.isEmpty()) continue;
+        if (t.isEmpty()) { pos = nl + 1; continue; }
         const int sp = t.indexOf(' ');
         const QByteArray verb = (sp < 0 ? t : t.left(sp)).toUpper();
         const QByteArray arg  = sp < 0 ? QByteArray() : t.mid(sp + 1).trimmed();
         const bool hasArg = !arg.isEmpty();
+
+        // The window must be placed before the first command that names a message
+        // number or enumerates. Hold that command (and anything after it), probe the
+        // mailbox, then re-feed. POP3 is lockstep, so nothing else is in flight.
+        const bool numbered = (verb == "RETR" || verb == "TOP" || verb == "DELE"
+                               || verb == "LIST" || verb == "UIDL" || verb == "STAT");
+        if (s->winPhase == WinPhase::NeedProbe && numbered) {
+            s->heldCmds = s->cmdBuf.mid(pos);   // this command and any trailing bytes
+            s->cmdBuf.clear();
+            startProbe(s);
+            return;
+        }
+        pos = nl + 1;
 
         PopReply kind = PopReply::Single;
         if (verb == "RETR")      kind = PopReply::Retr;
@@ -467,8 +550,134 @@ void MailInterceptor::trackPopCommands(Session *s, const QByteArray &data)
         // PASS carries the password, so never log its argument.
         emit logLine(tr("Mail ← device: %1")
                          .arg(QString::fromLatin1(verb == "PASS" ? verb : t)));
+
+        // Translate a message number to the server's numbering for the windowed view.
+        QByteArray outLine = line;
+        if (s->offset > 0 && hasArg
+            && (verb == "RETR" || verb == "TOP" || verb == "DELE"
+                || verb == "LIST" || verb == "UIDL")) {
+            const int argSp = arg.indexOf(' ');
+            const QByteArray numTok = argSp < 0 ? arg : arg.left(argSp);
+            bool ok = false;
+            const int n = numTok.toInt(&ok);
+            if (ok) {
+                const QByteArray rest = argSp < 0 ? QByteArray() : arg.mid(argSp);
+                QByteArray eol;
+                if (line.endsWith("\r\n"))    eol = "\r\n";
+                else if (line.endsWith("\n")) eol = "\n";
+                outLine = verb + ' ' + QByteArray::number(n + s->offset) + rest + eol;
+            }
+        }
+        s->up->write(outLine);
     }
     s->cmdBuf.remove(0, pos);   // keep only the trailing partial line
+}
+
+void MailInterceptor::startProbe(Session *s)
+{
+    if (m_limitDays > 0)
+        s->cutoff = QDateTime::currentDateTime().addDays(-m_limitDays);
+    s->winPhase = WinPhase::ProbingStat;
+    s->downBuf.clear();
+    emit logLine(tr("Mail: placing the download window for %1…").arg(target(s)));
+    s->up->write("STAT\r\n");
+}
+
+void MailInterceptor::pumpProbe(Session *s, const QByteArray &data)
+{
+    s->downBuf += data;
+    int pos = 0;
+    forever {
+        if (s->winPhase != WinPhase::ProbingStat && s->winPhase != WinPhase::ProbingTop)
+            break;
+
+        if (s->winPhase == WinPhase::ProbingTop && s->inProbeMulti) {
+            const int nl = s->downBuf.indexOf('\n', pos);
+            if (nl < 0) break;
+            const QByteArray line = s->downBuf.mid(pos, nl + 1 - pos);
+            pos = nl + 1;
+            if (line.trimmed() != ".") { s->probeBody += line; continue; }
+
+            // End of this TOP reply — decide whether the message is within the window.
+            const QDateTime date = parseMailDate(s->probeBody);
+            const bool recent = !date.isValid() || !s->cutoff.isValid()
+                                || date >= s->cutoff;
+            s->inProbeMulti = false;
+            s->probeBody.clear();
+            if (recent) {
+                s->probeK--;
+                if (s->probeK <= s->offsetCount || s->probeK < 1)
+                    finalizeWindow(s, s->offsetCount);   // recent all the way down
+                else
+                    s->up->write("TOP " + QByteArray::number(s->probeK) + " 0\r\n");
+            } else {
+                finalizeWindow(s, qMax(s->offsetCount, s->probeK));
+            }
+            continue;
+        }
+
+        const int nl = s->downBuf.indexOf('\n', pos);
+        if (nl < 0) break;
+        const QByteArray line = s->downBuf.mid(pos, nl + 1 - pos);
+        pos = nl + 1;
+
+        if (s->winPhase == WinPhase::ProbingStat) {
+            const QByteArray t = line.trimmed();
+            if (t.startsWith("+OK")) {
+                const QList<QByteArray> f = t.mid(3).trimmed().split(' ');
+                s->serverCount = f.size() >= 1 ? f.at(0).toInt() : 0;
+                s->offsetCount = m_limitCount > 0
+                                     ? qMax(0, s->serverCount - m_limitCount) : 0;
+                if (m_limitDays > 0 && s->serverCount > s->offsetCount) {
+                    s->probeK = s->serverCount;
+                    s->winPhase = WinPhase::ProbingTop;
+                    s->inProbeMulti = false;
+                    s->probeBody.clear();
+                    s->up->write("TOP " + QByteArray::number(s->probeK) + " 0\r\n");
+                } else {
+                    finalizeWindow(s, s->offsetCount);
+                }
+            } else {
+                emit logLine(tr("Mail: STAT failed while placing the window — "
+                                "showing the whole mailbox."));
+                finalizeWindow(s, 0);
+            }
+            continue;
+        }
+
+        // ProbingTop, first line of a reply.
+        if (line.trimmed().startsWith("+OK")) {
+            s->inProbeMulti = true;
+            s->probeBody.clear();
+        } else {
+            // TOP not supported — can't date-filter; fall back to the count limit.
+            emit logLine(tr("Mail: the server does not support TOP; applying the "
+                            "message-count limit only."));
+            finalizeWindow(s, s->offsetCount);
+        }
+    }
+    s->downBuf.remove(0, pos);
+}
+
+void MailInterceptor::finalizeWindow(Session *s, int offset)
+{
+    s->offset = qMax(0, offset);
+    s->winPhase = WinPhase::Ready;
+    s->downBuf.clear();
+
+    const int shown = qMax(0, s->serverCount - s->offset);
+    QStringList how;
+    if (m_limitCount > 0) how << tr("newest %1").arg(m_limitCount);
+    if (m_limitDays > 0)  how << tr("last %1 days").arg(m_limitDays);
+    emit logLine(tr("Mail: download window — showing the newest %1 of %2 message(s) (%3)")
+                     .arg(QString::number(shown), QString::number(s->serverCount),
+                          how.join(QStringLiteral(", "))));
+
+    // Release the device command that triggered the probe.
+    const QByteArray held = s->heldCmds;
+    s->heldCmds.clear();
+    if (!held.isEmpty())
+        feedDeviceCommands(s, held);
 }
 
 void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
@@ -514,6 +723,9 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
                                       humanBytes(saved)));
             } else {
                 QByteArray body = s->multiBody;
+                // Hide messages outside the window and renumber the rest to 1…
+                if (s->offset > 0 && (s->currentVerb == "LIST" || s->currentVerb == "UIDL"))
+                    body = filterRenumberList(body, s->offset);
                 if (ceiling > 0 && s->currentVerb == "LIST")
                     body = capListBody(body, ceiling);   // cap each listed message
                 out = s->statusLine + body + ".\r\n";
@@ -558,8 +770,8 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
 
         // STAT answers "+OK <count> <total-octets>" — the mailbox size the device
         // pre-checks against its RAM, which is where "not enough memory" is usually
-        // decided. Cap the reported total at count×ceiling so a mailbox of slimmed
-        // messages fits (we don't have per-message sizes here, so this is a bound).
+        // decided. Drop hidden messages from the count and cap the reported total so a
+        // large / slimmed mailbox fits (we have no per-message sizes here — a bound).
         if (cmd.verb == "STAT" && line.startsWith("+OK")) {
             QByteArray core, eol;
             splitEol(line, &core, &eol);
@@ -567,29 +779,44 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
             if (f.size() >= 2) {
                 const qint64 count = f.at(0).toLongLong();
                 const qint64 total = f.at(1).toLongLong();
-                qint64 reported = total;
+                const qint64 rptCount = s->offset > 0 ? qMax<qint64>(0, count - s->offset)
+                                                      : count;
+                qint64 rptTotal = total;
                 if (ceiling > 0)
-                    reported = qMin(total, count * qint64(ceiling));
-                if (reported != total)
-                    outLine = "+OK " + QByteArray::number(count) + ' '
-                              + QByteArray::number(reported) + eol;
+                    rptTotal = qMin(total, rptCount * qint64(ceiling));
+                else if (s->offset > 0 && count > 0)
+                    rptTotal = total * rptCount / count;   // rough windowed estimate
+                if (rptCount != count || rptTotal != total)
+                    outLine = "+OK " + QByteArray::number(rptCount) + ' '
+                              + QByteArray::number(rptTotal) + eol;
                 emit logLine(tr("Mail → device: STAT says %1 message(s), %2 total"
-                                " (real %3; the device weighs this against free RAM)")
-                                 .arg(QString::number(count),
-                                      humanBytes(reported), humanBytes(total)));
+                                " (mailbox has %3, %4)")
+                                 .arg(QString::number(rptCount), humanBytes(rptTotal),
+                                      QString::number(count), humanBytes(total)));
             }
-        } else if (cmd.verb == "LIST" && ceiling > 0 && line.startsWith("+OK")) {
-            // Single-message form: "+OK <n> <octets>".
+        } else if (cmd.verb == "LIST" && line.startsWith("+OK")) {
+            // Single-message form: "+OK <n> <octets>" — renumber and cap.
             QByteArray core, eol;
             splitEol(line, &core, &eol);
             QList<QByteArray> t = core.split(' ');
             if (t.size() >= 3) {
-                bool ok = false;
-                const qint64 oct = t.at(2).toLongLong(&ok);
-                if (ok && oct > ceiling) {
-                    t[2] = QByteArray::number(qint64(ceiling));
-                    outLine = t.join(' ') + eol;
-                }
+                bool okn = false, oko = false;
+                const qint64 num = t.at(1).toLongLong(&okn);
+                const qint64 oct = t.at(2).toLongLong(&oko);
+                bool changed = false;
+                if (okn && s->offset > 0) { t[1] = QByteArray::number(num - s->offset); changed = true; }
+                if (oko && ceiling > 0 && oct > ceiling) { t[2] = QByteArray::number(qint64(ceiling)); changed = true; }
+                if (changed) outLine = t.join(' ') + eol;
+            }
+        } else if (cmd.verb == "UIDL" && s->offset > 0 && line.startsWith("+OK")) {
+            // Single-message form: "+OK <n> <uid>" — renumber, keep the real UID.
+            QByteArray core, eol;
+            splitEol(line, &core, &eol);
+            QList<QByteArray> t = core.split(' ');
+            if (t.size() >= 3) {
+                bool okn = false;
+                const qint64 num = t.at(1).toLongLong(&okn);
+                if (okn) { t[1] = QByteArray::number(num - s->offset); outLine = t.join(' ') + eol; }
             }
         }
         toDevice(s, outLine);
@@ -609,10 +836,7 @@ void MailInterceptor::onUpstreamEncrypted(Session *s)
         s->bytes += s->greeting.size();
         s->greeting.clear();
     }
-    if (!s->pending.isEmpty()) {
-        s->up->write(s->pending);
-        s->pending.clear();
-    }
+    flushToUpstream(s);
 
     emit logLine(tr("Mail: secure channel to %1 established").arg(target(s)));
     publish(s);
@@ -642,9 +866,16 @@ void MailInterceptor::onUpstreamReadyRead(Session *s)
     const QByteArray data = up->readAll();
     if (data.isEmpty()) return;
 
-    // POP3 with slimming on: frame the replies and shrink RETR bodies. Everything
-    // else (other protocols, or slimming off) is a straight byte relay.
-    if (m_slim && s->protocol == Protocol::Pop3)
+    // While placing the download window, the server is answering our own injected
+    // STAT/TOP probe — consume it, don't relay it to the device.
+    if (s->winPhase == WinPhase::ProbingStat || s->winPhase == WinPhase::ProbingTop) {
+        pumpProbe(s, data);
+        return;
+    }
+
+    // Mediated POP3: frame the replies, shrink RETR bodies, apply the window.
+    // Everything else (other protocols, no mediation) is a straight byte relay.
+    if (mediatePop3(s))
         pumpPop3Downstream(s, data);
     else
         toDevice(s, data);

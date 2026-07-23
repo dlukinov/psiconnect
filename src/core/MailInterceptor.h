@@ -2,6 +2,7 @@
 
 #include <QObject>
 #include <QByteArray>
+#include <QDateTime>
 #include <QHash>
 #include <QHostAddress>
 #include <QString>
@@ -61,6 +62,15 @@ public:
      */
     void setReportedSizeCeiling(int bytes) { m_sizeCeiling = bytes; }
 
+    /**
+     * Limit which POP3 messages the device sees to the newest slice: only the
+     * newest @p count messages (0 = no count limit) and/or only those newer than
+     * @p days days (0 = no age limit). Hidden messages stay on the server. The
+     * interceptor probes the mailbox once per session (on the device's own
+     * authenticated connection) to place the window.
+     */
+    void setDownloadWindow(int count, int days) { m_limitCount = count; m_limitDays = days; }
+
     bool start();
     void stop();
     bool isRunning() const;
@@ -110,6 +120,17 @@ private:
     // One outstanding device command, kept so its reply can be framed and logged.
     struct PopCmd { PopReply kind; QByteArray verb; };
 
+    // Download-window state: the interceptor probes the mailbox once (STAT, then
+    // TOP down the tail to place the age cut-off) before exposing a renumbered,
+    // smaller mailbox to the device.
+    enum class WinPhase {
+        Off,          ///< no limit for this session — full mailbox passes through
+        NeedProbe,    ///< limit active, offset not yet placed
+        ProbingStat,  ///< waiting for our injected STAT reply
+        ProbingTop,   ///< walking TOP replies to find the age boundary
+        Ready,        ///< offset placed; windowed relay
+    };
+
     struct Session {
         int          id{0};
         QTcpSocket  *client{nullptr};
@@ -137,14 +158,35 @@ private:
         int               messages{0}; ///< RETR replies delivered on this session
         QByteArray        statusLine;  ///< the "+OK" line of the current multiline reply
         QByteArray        multiBody;   ///< accumulated dot-stuffed body of a RETR reply
+
+        // Download window.
+        WinPhase   winPhase{WinPhase::Off};
+        int        offset{0};          ///< device #i ↔ server #(i+offset)
+        QByteArray heldCmds;           ///< device command(s) held during the probe
+        int        serverCount{0};     ///< N, the real mailbox size
+        int        offsetCount{0};     ///< offset from the count limit
+        int        probeK{0};          ///< message currently being TOP-probed
+        bool       inProbeMulti{false};///< inside a TOP reply body
+        QByteArray probeBody;          ///< accumulated TOP headers
+        QDateTime  cutoff;             ///< messages older than this are hidden
     };
 
     void onClientReadyRead(Session *s);
     void onUpstreamReadyRead(Session *s);
     void onUpstreamEncrypted(Session *s);
-    /** Note a device command so the reply can be framed (and RETR replies slimmed). */
-    void trackPopCommands(Session *s, const QByteArray &data);
-    /** Frame POP3 replies, slimming RETR bodies; returns false if the session closed. */
+    /** True when the POP3 stream is mediated (slimming and/or a download window). */
+    bool mediatePop3(const Session *s) const;
+    /** Parse device commands: place the window, translate numbers, forward upstream. */
+    void feedDeviceCommands(Session *s, const QByteArray &data);
+    /** Forward pending device bytes upstream once the tunnel is usable. */
+    void flushToUpstream(Session *s);
+    /** Begin the once-per-session mailbox probe (inject STAT). */
+    void startProbe(Session *s);
+    /** Consume our injected STAT/TOP replies and place the window offset. */
+    void pumpProbe(Session *s, const QByteArray &data);
+    /** Fix the offset, log the window, and release the held device command. */
+    void finalizeWindow(Session *s, int offset);
+    /** Frame POP3 replies, slimming RETR bodies and applying the window. */
     void pumpPop3Downstream(Session *s, const QByteArray &data);
     /** Send server→device bytes, updating counters. */
     void toDevice(Session *s, const QByteArray &bytes);
@@ -165,6 +207,8 @@ private:
 
     bool                       m_slim{false};
     int                        m_sizeCeiling{0};   ///< bytes; 0 = report real sizes
+    int                        m_limitCount{0};    ///< newest-N window; 0 = no limit
+    int                        m_limitDays{0};     ///< age window in days; 0 = no limit
     MailMessageFilter::Options m_filterOpts;
 
     QHash<QTcpSocket *, Session *> m_byClient;

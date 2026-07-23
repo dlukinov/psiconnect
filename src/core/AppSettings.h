@@ -135,4 +135,18 @@ void setMailStripAttachmentsOverKb(int kb);
 int  mailReportedSizeCeilingKb();
 void setMailReportedSizeCeilingKb(int kb);
 
+// ── Download window ─────────────────────────────────────────────────────────
+// Limit which POP3 messages the device sees, so a large mailbox doesn't
+// overwhelm it. The interceptor exposes only the newest slice; hidden messages
+// stay on the server and reappear if the window is widened.
+
+/** Only expose the newest N POP3 messages. 0 = no count limit. Default 0. */
+int  mailLimitCount();
+void setMailLimitCount(int count);
+
+/** Only expose POP3 messages newer than this many days. 0 = no age limit.
+ *  Default 30. */
+int  mailLimitDays();
+void setMailLimitDays(int days);
+
 } // namespace AppSettings

@@ -362,6 +362,8 @@ void MainWindow::connectBackend()
         m_mailInterceptor->setSlimming(AppSettings::mailSlimMessages(), fo);
         m_mailInterceptor->setReportedSizeCeiling(
             AppSettings::mailReportedSizeCeilingKb() * 1024);
+        m_mailInterceptor->setDownloadWindow(AppSettings::mailLimitCount(),
+                                             AppSettings::mailLimitDays());
 
         const bool mailUp = m_mailInterceptor->start();
         const bool dnsUp  = m_dnsSniffer->start();

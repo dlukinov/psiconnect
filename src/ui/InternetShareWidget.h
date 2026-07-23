@@ -106,6 +106,8 @@ private:
     QCheckBox   *m_mailStripHtml;    // convert HTML-only bodies to plain text
     QSpinBox    *m_mailAttachCap;    // strip attachments over N KB (0 = keep all)
     QSpinBox    *m_mailSizeCeiling;  // cap the size reported in STAT/LIST (0 = real)
+    QSpinBox    *m_mailLimitCount;   // only expose newest N messages (0 = all)
+    QSpinBox    *m_mailLimitDays;    // only expose messages newer than N days (0 = all)
     QLabel      *m_mailStatus;
     QLabel      *m_mailInstructions;
     QTableWidget *m_mailTable;

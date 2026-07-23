@@ -438,6 +438,30 @@ void InternetShareWidget::buildMailGroup(QWidget *parent, QVBoxLayout *into)
     capRow->addStretch();
     layout->addLayout(capRow);
 
+    // Download window — limit how many / how old the messages the device sees are.
+    auto *winRow = new QHBoxLayout;
+    m_mailLimitCount = new QSpinBox(group);
+    m_mailLimitCount->setRange(0, 100000);
+    m_mailLimitCount->setValue(AppSettings::mailLimitCount());
+    m_mailLimitCount->setSpecialValueText(tr("no limit"));   // shown when 0
+    m_mailLimitCount->setToolTip(tr("Only the newest messages are shown to the device; "
+                                    "older ones stay on the server and reappear if you "
+                                    "raise the limit."));
+    m_mailLimitDays = new QSpinBox(group);
+    m_mailLimitDays->setRange(0, 3650);
+    m_mailLimitDays->setValue(AppSettings::mailLimitDays());
+    m_mailLimitDays->setSuffix(tr(" days"));
+    m_mailLimitDays->setSpecialValueText(tr("no limit"));    // shown when 0
+    m_mailLimitDays->setToolTip(tr("Messages older than this are hidden from the device. "
+                                   "PsiConnect checks each message's date on the fast link "
+                                   "to the server."));
+    winRow->addWidget(new QLabel(tr("Only download the newest:"), group));
+    winRow->addWidget(m_mailLimitCount);
+    winRow->addWidget(new QLabel(tr("messages, from the last:"), group));
+    winRow->addWidget(m_mailLimitDays);
+    winRow->addStretch();
+    layout->addLayout(winRow);
+
     auto *row = new QHBoxLayout;
     m_mailStatus = new QLabel(group);
     row->addWidget(m_mailStatus, 1);
@@ -486,6 +510,10 @@ void InternetShareWidget::buildMailGroup(QWidget *parent, QVBoxLayout *into)
             [](int kb) { AppSettings::setMailStripAttachmentsOverKb(kb); });
     connect(m_mailSizeCeiling, QOverload<int>::of(&QSpinBox::valueChanged), this,
             [](int kb) { AppSettings::setMailReportedSizeCeilingKb(kb); });
+    connect(m_mailLimitCount, QOverload<int>::of(&QSpinBox::valueChanged), this,
+            [](int n) { AppSettings::setMailLimitCount(n); });
+    connect(m_mailLimitDays, QOverload<int>::of(&QSpinBox::valueChanged), this,
+            [](int d) { AppSettings::setMailLimitDays(d); });
 
     // Show the stored ports as a tidy, sorted, comma-separated list.
     QStringList portStrs;
@@ -562,6 +590,9 @@ void InternetShareWidget::updateMailControls()
     m_mailStripHtml->setEnabled(slim);
     m_mailAttachCap->setEnabled(slim);
     m_mailSizeCeiling->setEnabled(slim);
+    // The download window works independently of slimming.
+    m_mailLimitCount->setEnabled(enabled);
+    m_mailLimitDays->setEnabled(enabled);
 
     QString state;
     QString color;
