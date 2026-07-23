@@ -53,6 +53,14 @@ public:
      */
     void setSlimming(bool on, const MailMessageFilter::Options &opt);
 
+    /**
+     * Cap the per-message size reported in POP3 STAT/LIST at this many bytes
+     * (0 = report real sizes). Only takes effect while slimming is on. The device
+     * weighs those totals against its RAM before downloading, so a large mailbox
+     * of slimmed messages otherwise fails the pre-check.
+     */
+    void setReportedSizeCeiling(int bytes) { m_sizeCeiling = bytes; }
+
     bool start();
     void stop();
     bool isRunning() const;
@@ -156,6 +164,7 @@ private:
     quint16     m_localPort{0};
 
     bool                       m_slim{false};
+    int                        m_sizeCeiling{0};   ///< bytes; 0 = report real sizes
     MailMessageFilter::Options m_filterOpts;
 
     QHash<QTcpSocket *, Session *> m_byClient;

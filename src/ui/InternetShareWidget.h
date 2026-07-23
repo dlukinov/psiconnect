@@ -105,6 +105,7 @@ private:
     QCheckBox   *m_mailSlim;         // slim fetched messages for the small device
     QCheckBox   *m_mailStripHtml;    // convert HTML-only bodies to plain text
     QSpinBox    *m_mailAttachCap;    // strip attachments over N KB (0 = keep all)
+    QSpinBox    *m_mailSizeCeiling;  // cap the size reported in STAT/LIST (0 = real)
     QLabel      *m_mailStatus;
     QLabel      *m_mailInstructions;
     QTableWidget *m_mailTable;

@@ -360,6 +360,8 @@ void MainWindow::connectBackend()
         fo.stripAttachmentsOverKb = AppSettings::mailStripAttachmentsOverKb();
         fo.targetCharset = AppSettings::proxyCharset().toLatin1();   // the device code page
         m_mailInterceptor->setSlimming(AppSettings::mailSlimMessages(), fo);
+        m_mailInterceptor->setReportedSizeCeiling(
+            AppSettings::mailReportedSizeCeilingKb() * 1024);
 
         const bool mailUp = m_mailInterceptor->start();
         const bool dnsUp  = m_dnsSniffer->start();

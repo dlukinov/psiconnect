@@ -422,6 +422,19 @@ void InternetShareWidget::buildMailGroup(QWidget *parent, QVBoxLayout *into)
                                    "note. The server's copy is untouched."));
     capRow->addWidget(new QLabel(tr("Strip attachments over:"), group));
     capRow->addWidget(m_mailAttachCap);
+    capRow->addSpacing(20);
+    m_mailSizeCeiling = new QSpinBox(group);
+    m_mailSizeCeiling->setRange(0, 100000);
+    m_mailSizeCeiling->setValue(AppSettings::mailReportedSizeCeilingKb());
+    m_mailSizeCeiling->setSuffix(tr(" KB"));
+    m_mailSizeCeiling->setSpecialValueText(tr("real size"));   // shown when 0
+    m_mailSizeCeiling->setToolTip(tr("The device adds up the sizes it's told (in POP3 "
+                                     "STAT/LIST) and refuses to fetch if that exceeds its "
+                                     "free memory. Capping the reported size gets a large "
+                                     "mailbox past that check. Smaller messages report their "
+                                     "true size."));
+    capRow->addWidget(new QLabel(tr("Report each message as at most:"), group));
+    capRow->addWidget(m_mailSizeCeiling);
     capRow->addStretch();
     layout->addLayout(capRow);
 
@@ -471,6 +484,8 @@ void InternetShareWidget::buildMailGroup(QWidget *parent, QVBoxLayout *into)
             [](bool on) { AppSettings::setMailStripHtml(on); });
     connect(m_mailAttachCap, QOverload<int>::of(&QSpinBox::valueChanged), this,
             [](int kb) { AppSettings::setMailStripAttachmentsOverKb(kb); });
+    connect(m_mailSizeCeiling, QOverload<int>::of(&QSpinBox::valueChanged), this,
+            [](int kb) { AppSettings::setMailReportedSizeCeilingKb(kb); });
 
     // Show the stored ports as a tidy, sorted, comma-separated list.
     QStringList portStrs;
@@ -546,6 +561,7 @@ void InternetShareWidget::updateMailControls()
     const bool slim = enabled && m_mailSlim->isChecked();
     m_mailStripHtml->setEnabled(slim);
     m_mailAttachCap->setEnabled(slim);
+    m_mailSizeCeiling->setEnabled(slim);
 
     QString state;
     QString color;

@@ -55,6 +55,58 @@ qint64 sumListSizes(const QByteArray &body)
     return total;
 }
 
+// Split a wire line into its content and its EOL, so rewrites preserve framing.
+void splitEol(const QByteArray &line, QByteArray *core, QByteArray *eol)
+{
+    *core = line;
+    if (core->endsWith("\r\n"))    { *eol = "\r\n"; core->chop(2); }
+    else if (core->endsWith("\n")) { *eol = "\n";  core->chop(1); }
+    else                             *eol = QByteArray();
+}
+
+// Replace the first numeric token of a "+OK <n> …" line (STAT total / RETR octets).
+QByteArray rewriteFirstCount(const QByteArray &okLine, qint64 newVal)
+{
+    QByteArray core, eol;
+    splitEol(okLine, &core, &eol);
+    QList<QByteArray> t = core.split(' ');
+    for (int i = 1; i < t.size(); ++i) {
+        if (t.at(i).isEmpty()) continue;
+        bool ok = false;
+        t.at(i).toLongLong(&ok);
+        if (ok) { t[i] = QByteArray::number(newVal); break; }
+        break;   // first non-empty token after +OK wasn't a number — leave alone
+    }
+    return t.join(' ') + eol;
+}
+
+// Cap the octet field of every "<num> <octets>" line in a LIST body.
+QByteArray capListBody(const QByteArray &body, int ceiling)
+{
+    if (ceiling <= 0) return body;
+    QByteArray out;
+    int pos = 0;
+    while (pos <= body.size()) {
+        const int nl = body.indexOf('\n', pos);
+        const bool last = (nl < 0);
+        const int end = last ? body.size() : nl + 1;
+        QByteArray core, eol;
+        splitEol(body.mid(pos, end - pos), &core, &eol);
+        QList<QByteArray> f = core.split(' ');
+        if (f.size() >= 2) {
+            bool a = false, b = false;
+            const qint64 num = f.at(0).toLongLong(&a);
+            const qint64 oct = f.at(1).toLongLong(&b);
+            if (a && b && oct > ceiling)
+                core = QByteArray::number(num) + ' ' + QByteArray::number(qint64(ceiling));
+        }
+        out += core + eol;
+        if (last) break;
+        pos = end;
+    }
+    return out;
+}
+
 // The already-encrypted twin of a plaintext mail port, to retry on when the
 // server turns out not to offer STARTTLS.
 quint16 siblingSecurePort(quint16 port)
@@ -421,6 +473,10 @@ void MailInterceptor::trackPopCommands(Session *s, const QByteArray &data)
 
 void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
 {
+    // Cap per-message sizes reported to the device only while slimming — that's
+    // when the delivered message really is smaller than the server's size.
+    const int ceiling = (m_slim && m_sizeCeiling > 0) ? m_sizeCeiling : 0;
+
     s->downBuf += data;
     // Scan with an index and compact once at the end: front-removal per line would
     // be O(n²) on a large message.
@@ -444,24 +500,30 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
                 qint64 saved = 0;
                 const QByteArray raw = MailMessageFilter::dotUnstuff(s->multiBody);
                 const QByteArray slim = MailMessageFilter::slim(raw, m_filterOpts, &saved);
-                out = s->statusLine + MailMessageFilter::dotStuff(slim) + ".\r\n";
+                const QByteArray stuffed = MailMessageFilter::dotStuff(slim);
+                // Report the real slimmed size in the RETR "+OK <octets>" line so the
+                // device's per-message expectation matches what it actually receives.
+                out = rewriteFirstCount(s->statusLine, slim.size()) + stuffed + ".\r\n";
                 s->messages++;
                 m_messages++;
                 if (saved > 0) m_bytesSaved += saved;
                 emit logLine(tr("Mail → device: message %1 — %2 delivered (was %3, saved %4)")
                                  .arg(QString::number(s->messages),
-                                      humanBytes(out.size()),
+                                      humanBytes(stuffed.size()),
                                       humanBytes(original),
                                       humanBytes(saved)));
             } else {
-                out = s->statusLine + s->multiBody + ".\r\n";
+                QByteArray body = s->multiBody;
+                if (ceiling > 0 && s->currentVerb == "LIST")
+                    body = capListBody(body, ceiling);   // cap each listed message
+                out = s->statusLine + body + ".\r\n";
                 // LIST/UIDL without an argument enumerate the whole mailbox — this is
                 // the total the device weighs against its free memory, so surface it.
                 if (s->currentVerb == "LIST" || s->currentVerb == "UIDL")
                     emit logLine(tr("Mail → device: %1 lists %2 message(s), %3 total%4")
                                      .arg(QString::fromLatin1(s->currentVerb),
-                                          QString::number(countListLines(s->multiBody)),
-                                          humanBytes(sumListSizes(s->multiBody)),
+                                          QString::number(countListLines(body)),
+                                          humanBytes(sumListSizes(body)),
                                           s->currentVerb == "UIDL" ? tr(" (sizes n/a)")
                                                                    : QString()));
             }
@@ -492,19 +554,45 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
             continue;
         }
 
+        QByteArray outLine = line;
+
         // STAT answers "+OK <count> <total-octets>" — the mailbox size the device
-        // pre-checks against its RAM. Log it: this is where "not enough memory" is
-        // usually decided, and we still report the *original* (un-slimmed) totals.
+        // pre-checks against its RAM, which is where "not enough memory" is usually
+        // decided. Cap the reported total at count×ceiling so a mailbox of slimmed
+        // messages fits (we don't have per-message sizes here, so this is a bound).
         if (cmd.verb == "STAT" && line.startsWith("+OK")) {
-            const QByteArray body = line.trimmed().mid(3).trimmed();
-            const QList<QByteArray> f = body.split(' ');
-            if (f.size() >= 2)
-                emit logLine(tr("Mail → device: STAT says %1 message(s), %2 total "
-                                "(original size — the device weighs this against free RAM)")
-                                 .arg(QString::fromLatin1(f.at(0)),
-                                      humanBytes(f.at(1).toLongLong())));
+            QByteArray core, eol;
+            splitEol(line, &core, &eol);
+            const QList<QByteArray> f = core.mid(3).trimmed().split(' ');
+            if (f.size() >= 2) {
+                const qint64 count = f.at(0).toLongLong();
+                const qint64 total = f.at(1).toLongLong();
+                qint64 reported = total;
+                if (ceiling > 0)
+                    reported = qMin(total, count * qint64(ceiling));
+                if (reported != total)
+                    outLine = "+OK " + QByteArray::number(count) + ' '
+                              + QByteArray::number(reported) + eol;
+                emit logLine(tr("Mail → device: STAT says %1 message(s), %2 total"
+                                " (real %3; the device weighs this against free RAM)")
+                                 .arg(QString::number(count),
+                                      humanBytes(reported), humanBytes(total)));
+            }
+        } else if (cmd.verb == "LIST" && ceiling > 0 && line.startsWith("+OK")) {
+            // Single-message form: "+OK <n> <octets>".
+            QByteArray core, eol;
+            splitEol(line, &core, &eol);
+            QList<QByteArray> t = core.split(' ');
+            if (t.size() >= 3) {
+                bool ok = false;
+                const qint64 oct = t.at(2).toLongLong(&ok);
+                if (ok && oct > ceiling) {
+                    t[2] = QByteArray::number(qint64(ceiling));
+                    outLine = t.join(' ') + eol;
+                }
+            }
         }
-        toDevice(s, line);
+        toDevice(s, outLine);
     }
     s->downBuf.remove(0, pos);
 }

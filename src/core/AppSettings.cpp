@@ -26,6 +26,7 @@ const QString kKeyMailInterceptPorts = QStringLiteral("mail/interceptPorts");
 const QString kKeyMailSlim           = QStringLiteral("mail/slimMessages");
 const QString kKeyMailStripHtml      = QStringLiteral("mail/stripHtml");
 const QString kKeyMailStripAttachKb  = QStringLiteral("mail/stripAttachmentsOverKb");
+const QString kKeyMailSizeCeilingKb  = QStringLiteral("mail/reportedSizeCeilingKb");
 
 // Return a trimmed string setting, substituting a fallback when unset/blank.
 QString stringSetting(const QString &key, const QString &fallback)
@@ -298,4 +299,17 @@ void AppSettings::setMailStripAttachmentsOverKb(int kb)
 {
     QSettings s;
     s.setValue(kKeyMailStripAttachKb, kb < 0 ? 0 : kb);
+}
+
+int AppSettings::mailReportedSizeCeilingKb()
+{
+    QSettings s;
+    const int kb = s.value(kKeyMailSizeCeilingKb, 8).toInt();
+    return kb < 0 ? 0 : kb;
+}
+
+void AppSettings::setMailReportedSizeCeilingKb(int kb)
+{
+    QSettings s;
+    s.setValue(kKeyMailSizeCeilingKb, kb < 0 ? 0 : kb);
 }

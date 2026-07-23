@@ -237,8 +237,18 @@ the desktop first:
 Only the delivered copy is slimmed; the **server's copy is untouched**, so "leave mail
 on server" preserves the originals (attachment stripping is why that matters). In
 testing a 166 KB message arrives as well under 1 KB. The Internet page reports the
-bytes saved. Slimming applies to **POP3** fetches; IMAP/SMTP still get TLS but are not
-rewritten.
+bytes saved and how many messages were delivered. Slimming applies to **POP3** fetches;
+IMAP/SMTP still get TLS but are not rewritten.
+
+**Getting past the device's memory pre-check.** The Psion adds up the message sizes it
+is told in POP3 `STAT`/`LIST` and refuses the whole fetch if that total exceeds its free
+RAM — *before* downloading anything. But those sizes are the server's originals, so a
+slimmed mailbox still looks too big. With slimming on, PsiConnect therefore caps the
+size it reports for each message at a ceiling (default **8 KB**, editable — "Report each
+message as at most"); genuinely smaller messages report their true size, and the `RETR`
+reply reports the real slimmed size. Clients read each message to its end-of-message
+marker regardless, so capping the advertised size never truncates anything. The Activity
+log shows the reported vs. real totals so it's clear what the device is being told.
 
 ## Requirements
 

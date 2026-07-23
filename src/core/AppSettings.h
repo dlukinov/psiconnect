@@ -127,4 +127,12 @@ void setMailStripHtml(bool on);
 int  mailStripAttachmentsOverKb();
 void setMailStripAttachmentsOverKb(int kb);
 
+/**
+ * When slimming, the largest size (KB) to report for any one message in POP3
+ * STAT/LIST. The device weighs those totals against its free RAM before
+ * downloading, so capping them past its memory pre-check. Genuinely smaller
+ * messages report their true size. 0 = report real sizes. Default 8. */
+int  mailReportedSizeCeilingKb();
+void setMailReportedSizeCeilingKb(int kb);
+
 } // namespace AppSettings
