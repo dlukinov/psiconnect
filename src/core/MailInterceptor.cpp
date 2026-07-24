@@ -808,12 +808,12 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
             const bool isTop  = (s->currentVerb == "TOP");
             const bool isRetr = (s->currentVerb == "RETR");
             if (s->filterThis && isTop) {
-                // Header preview: only recode (decode RFC 2047 Subject/From) so the
-                // message list is readable. Emit the headers as =?device-charset?B?…?=
-                // words — the list view has no message charset to render raw bytes with.
-                // Don't slim a truncated body, don't resize.
+                // Header preview: the device's list can't render non-ASCII there in
+                // any form (raw bytes → "?", encoded-words → mangled), so romanise
+                // Subject/From to Latin to keep the list legible; the opened message
+                // still shows real Cyrillic. Don't slim a truncated body, don't resize.
                 MailMessageFilter::Options fo;
-                fo.headersAsEncodedWords = true;
+                fo.transliterateHeaders = true;
                 fo.stripHtml = false;
                 fo.stripAttachmentsOverKb = 0;
                 fo.targetCharset = m_deviceCharset;

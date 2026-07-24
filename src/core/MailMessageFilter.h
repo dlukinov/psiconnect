@@ -34,11 +34,15 @@ public:
         /**
          * How to render decoded non-ASCII Subject/From headers. Default false emits
          * raw 8-bit code-page bytes (the full-message viewer applies the message's
-         * charset to them). True re-encodes them as =?targetCharset?B?…?= words —
-         * self-describing, which a header-list preview needs since it has no message
-         * charset to fall back on.
+         * charset to them). True re-encodes them as =?targetCharset?B?…?= words.
          */
         bool       headersAsEncodedWords = false;
+        /**
+         * Romanise non-ASCII Subject/From to plain ASCII (Cyrillic → Latin). For a
+         * header-list preview on a device that can't render non-ASCII there at all,
+         * this at least keeps the list legible; the full message keeps real Cyrillic.
+         */
+        bool       transliterateHeaders = false;
     };
 
     /**
