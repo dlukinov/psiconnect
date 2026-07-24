@@ -542,6 +542,11 @@ Entity processOutgoing(const Entity &e, const QByteArray &deviceCharset)
 
 } // namespace
 
+QString MailMessageFilter::decodeHeaderText(const QByteArray &value)
+{
+    return decodeRfc2047(value);
+}
+
 QByteArray MailMessageFilter::recodeOutgoing(const QByteArray &message,
                                              const QByteArray &deviceCharset)
 {

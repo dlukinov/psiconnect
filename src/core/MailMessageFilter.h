@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QString>
 
 /**
  * Slims a fetched mail message down to what a memory-starved Psion can hold.
@@ -60,6 +61,9 @@ public:
      */
     static QByteArray recodeOutgoing(const QByteArray &message,
                                      const QByteArray &deviceCharset);
+
+    /** Decode a header value's RFC 2047 words to readable Unicode (for logging). */
+    static QString decodeHeaderText(const QByteArray &value);
 
     // POP3 dot-stuffing (RFC 1939 §3, "byte-stuffing"). Pure and directly tested:
     // a line beginning with '.' is sent with an extra leading '.', and the reader

@@ -820,6 +820,21 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
                 const QByteArray raw = MailMessageFilter::dotUnstuff(s->multiBody);
                 const QByteArray rec = MailMessageFilter::slim(raw, fo, nullptr);
                 out = s->statusLine + MailMessageFilter::dotStuff(rec) + ".\r\n";
+
+                // Diagnostic: show the decoded preview headers, so what PsiConnect
+                // sends can be compared against what the device's list displays.
+                const int he = raw.indexOf("\r\n\r\n");
+                const QByteArray hdrs = he < 0 ? raw : raw.left(he);
+                QString from, subject;
+                for (const QByteArray &ln : hdrs.split('\n')) {
+                    const QByteArray l = ln.trimmed();
+                    if (l.left(5).toLower() == "from:")
+                        from = MailMessageFilter::decodeHeaderText(l.mid(5).trimmed());
+                    else if (l.left(8).toLower() == "subject:")
+                        subject = MailMessageFilter::decodeHeaderText(l.mid(8).trimmed());
+                }
+                emit logLine(tr("Mail → device: preview — From: %1 · Subject: %2")
+                                 .arg(from, subject));
             } else if (s->filterThis && isRetr) {
                 const int original = s->multiBody.size();
                 MailMessageFilter::Options fo = m_filterOpts;
