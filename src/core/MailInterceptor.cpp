@@ -809,8 +809,11 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
             const bool isRetr = (s->currentVerb == "RETR");
             if (s->filterThis && isTop) {
                 // Header preview: only recode (decode RFC 2047 Subject/From) so the
-                // message list is readable. Don't slim a truncated body, don't resize.
+                // message list is readable. Emit the headers as =?device-charset?B?…?=
+                // words — the list view has no message charset to render raw bytes with.
+                // Don't slim a truncated body, don't resize.
                 MailMessageFilter::Options fo;
+                fo.headersAsEncodedWords = true;
                 fo.stripHtml = false;
                 fo.stripAttachmentsOverKb = 0;
                 fo.targetCharset = m_deviceCharset;

@@ -240,31 +240,38 @@ QString decodeRfc2047(const QByteArray &value)
     return out;
 }
 
-// Encode text as one or more =?UTF-8?B?…?= words (folded so each stays short), or
-// return it as plain ASCII when it has no non-ASCII characters.
-QByteArray encodeRfc2047Utf8(const QString &text)
+// Encode text as one or more =?charset?B?…?= words (folded so each stays short,
+// and split on character boundaries so a multi-byte char is never cut), or return
+// it as plain ASCII when it has no non-ASCII characters.
+QByteArray encodeRfc2047(const QString &text, const QByteArray &charset)
 {
     bool ascii = true;
     for (const QChar c : text) if (c.unicode() > 127) { ascii = false; break; }
     if (ascii) return text.toLatin1();
 
+    QTextCodec *cs = QTextCodec::codecForName(charset);
+    QByteArray cname = charset;
+    if (!cs) { cs = QTextCodec::codecForName("UTF-8"); cname = "UTF-8"; }
+    const QByteArray label = "=?" + cname + "?B?";
+
     QByteArray out;
-    QByteArray chunk;
-    const int kMaxRaw = 39;   // UTF-8 bytes per word → encoded word stays < 75 chars
+    QString chunk;
+    const int kMaxRaw = 36;   // encoded-charset bytes per word → word stays < 75 chars
+    const auto flush = [&]() {
+        if (chunk.isEmpty()) return;
+        out += (out.isEmpty() ? QByteArray() : "\r\n ")
+               + label + cs->fromUnicode(chunk).toBase64() + "?=";
+        chunk.clear();
+    };
     for (const QChar c : text) {
-        const QByteArray u = QString(c).toUtf8();
-        if (chunk.size() + u.size() > kMaxRaw) {
-            out += (out.isEmpty() ? "" : "\r\n ") + QByteArray("=?UTF-8?B?")
-                   + chunk.toBase64() + "?=";
-            chunk.clear();
-        }
-        chunk += u;
+        chunk += c;
+        if (cs->fromUnicode(chunk).size() >= kMaxRaw) flush();
     }
-    if (!chunk.isEmpty())
-        out += (out.isEmpty() ? "" : "\r\n ") + QByteArray("=?UTF-8?B?")
-               + chunk.toBase64() + "?=";
+    flush();
     return out;
 }
+
+QByteArray encodeRfc2047Utf8(const QString &text) { return encodeRfc2047(text, "UTF-8"); }
 
 bool isRewritableHeader(const QByteArray &nameLower)
 {
@@ -466,13 +473,19 @@ QByteArray MailMessageFilter::slim(const QByteArray &message, const Options &opt
 
     Entity out = process(in, opt);
 
-    // Decode RFC 2047 words in Subject/From/… into the device code page, so the
-    // vintage client shows readable headers instead of "=?UTF-8?B?…?=".
+    // Recode RFC 2047 words in Subject/From/… from whatever charset they used into
+    // the device code page, so the vintage client shows readable headers instead of
+    // "=?UTF-8?B?…?=" (which it can't render). Either as raw code-page bytes (the
+    // message viewer applies the message charset) or, for a header-list preview, as
+    // a self-describing =?device-charset?B?…?= word.
     if (!opt.targetCharset.isEmpty()) {
         QTextCodec *dst = QTextCodec::codecForName(opt.targetCharset);
         if (dst) {
-            out.headers = rewriteHeaderFields(out.headers, [dst](const QByteArray &v) {
-                return dst->fromUnicode(decodeRfc2047(v));
+            const QByteArray cs = opt.targetCharset;
+            const bool asWords = opt.headersAsEncodedWords;
+            out.headers = rewriteHeaderFields(out.headers, [dst, cs, asWords](const QByteArray &v) {
+                const QString decoded = decodeRfc2047(v);
+                return asWords ? encodeRfc2047(decoded, cs) : dst->fromUnicode(decoded);
             });
         }
     }

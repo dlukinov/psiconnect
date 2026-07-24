@@ -30,6 +30,14 @@ public:
         bool       stripHtml = true;             ///< HTML-only bodies → plain text
         int        stripAttachmentsOverKb = 50;  ///< 0 = keep every attachment
         QByteArray targetCharset;                ///< e.g. "windows-1251"; empty = don't recode
+        /**
+         * How to render decoded non-ASCII Subject/From headers. Default false emits
+         * raw 8-bit code-page bytes (the full-message viewer applies the message's
+         * charset to them). True re-encodes them as =?targetCharset?B?…?= words —
+         * self-describing, which a header-list preview needs since it has no message
+         * charset to fall back on.
+         */
+        bool       headersAsEncodedWords = false;
     };
 
     /**
