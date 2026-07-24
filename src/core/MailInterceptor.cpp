@@ -134,6 +134,38 @@ QDateTime parseMailDate(const QByteArray &headers)
     return QDateTime();
 }
 
+// The octet count a RETR "+OK <n> octets" status line reports (the real message
+// size), or 0 with *ok=false when it isn't there.
+qint64 statusOctets(const QByteArray &statusLine, bool *ok)
+{
+    QByteArray core, eol;
+    splitEol(statusLine, &core, &eol);
+    const QList<QByteArray> t = core.split(' ');
+    if (t.size() >= 2) return t.at(1).toLongLong(ok);
+    if (ok) *ok = false;
+    return 0;
+}
+
+// Pad (or trim) a message to exactly `target` un-dot-stuffed bytes, ending on a
+// CRLF so the POP3 terminator stays on its own line. The Psion reads the number of
+// bytes it was told in LIST/RETR before looking for the end marker, so a slimmed
+// message that is smaller than announced would otherwise leave it waiting forever.
+QByteArray padMessageTo(QByteArray msg, int target)
+{
+    if (!msg.endsWith("\r\n")) msg += "\r\n";
+    if (msg.size() == target) return msg;
+    if (msg.size() < target) {
+        const int pad = target - msg.size();
+        if (pad >= 2) msg += QByteArray(pad - 2, ' ') + "\r\n";  // a line of spaces
+        else          msg += QByteArray(pad, ' ');
+        return msg;
+    }
+    // Larger than the cap (rare — a long text message): trim, keeping a clean line end.
+    msg = msg.left(target);
+    if (msg.size() >= 2) { msg[msg.size() - 2] = '\r'; msg[msg.size() - 1] = '\n'; }
+    return msg;
+}
+
 // Cap the octet field of every "<num> <octets>" line in a LIST body.
 QByteArray capListBody(const QByteArray &body, int ceiling)
 {
@@ -771,29 +803,46 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
                 continue;
             }
 
-            // Terminator reached — emit the (possibly slimmed) reply.
+            // Terminator reached — emit the (possibly transformed) reply.
             QByteArray out;
-            if (s->filterThis) {
+            const bool isTop  = (s->currentVerb == "TOP");
+            const bool isRetr = (s->currentVerb == "RETR");
+            if (s->filterThis && isTop) {
+                // Header preview: only recode (decode RFC 2047 Subject/From) so the
+                // message list is readable. Don't slim a truncated body, don't resize.
+                MailMessageFilter::Options fo;
+                fo.stripHtml = false;
+                fo.stripAttachmentsOverKb = 0;
+                fo.targetCharset = m_deviceCharset;
+                const QByteArray raw = MailMessageFilter::dotUnstuff(s->multiBody);
+                const QByteArray rec = MailMessageFilter::slim(raw, fo, nullptr);
+                out = s->statusLine + MailMessageFilter::dotStuff(rec) + ".\r\n";
+            } else if (s->filterThis && isRetr) {
                 const int original = s->multiBody.size();
-                qint64 saved = 0;
-                // Recoding runs even with slimming off; when off, don't strip.
                 MailMessageFilter::Options fo = m_filterOpts;
                 fo.targetCharset = m_recode ? m_deviceCharset : QByteArray();
                 if (!m_slim) { fo.stripHtml = false; fo.stripAttachmentsOverKb = 0; }
                 const QByteArray raw = MailMessageFilter::dotUnstuff(s->multiBody);
-                const QByteArray slim = MailMessageFilter::slim(raw, fo, &saved);
-                const QByteArray stuffed = MailMessageFilter::dotStuff(slim);
-                // Report the real slimmed size in the RETR "+OK <octets>" line so the
-                // device's per-message expectation matches what it actually receives.
-                out = rewriteFirstCount(s->statusLine, slim.size()) + stuffed + ".\r\n";
+                QByteArray slim = MailMessageFilter::slim(raw, fo, nullptr);
+
+                // The device reads the exact byte count it was told in LIST before
+                // looking for the end marker. That announced size is min(real, cap),
+                // so pad the (smaller, slimmed) message to it — otherwise the client
+                // stalls waiting for bytes that never arrive.
+                bool ok = false;
+                const qint64 real = statusOctets(s->statusLine, &ok);
+                const qint64 target = (ceiling > 0 && ok) ? qMin(real, qint64(ceiling))
+                                                          : (ok ? real : slim.size());
+                slim = padMessageTo(slim, int(target));
+
+                out = rewriteFirstCount(s->statusLine, slim.size())
+                      + MailMessageFilter::dotStuff(slim) + ".\r\n";
                 s->messages++;
                 m_messages++;
-                if (saved > 0) m_bytesSaved += saved;
-                emit logLine(tr("Mail → device: message %1 — %2 delivered (was %3, saved %4)")
+                if (original > slim.size()) m_bytesSaved += original - slim.size();
+                emit logLine(tr("Mail → device: message %1 — %2 delivered (was %3)")
                                  .arg(QString::number(s->messages),
-                                      humanBytes(stuffed.size()),
-                                      humanBytes(original),
-                                      humanBytes(saved)));
+                                      humanBytes(slim.size()), humanBytes(original)));
             } else {
                 QByteArray body = s->multiBody;
                 // Hide messages outside the window and renumber the rest to 1…
@@ -802,15 +851,14 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
                 if (ceiling > 0 && s->currentVerb == "LIST")
                     body = capListBody(body, ceiling);   // cap each listed message
                 out = s->statusLine + body + ".\r\n";
-                // LIST/UIDL without an argument enumerate the whole mailbox — this is
-                // the total the device weighs against its free memory, so surface it.
-                if (s->currentVerb == "LIST" || s->currentVerb == "UIDL")
-                    emit logLine(tr("Mail → device: %1 lists %2 message(s), %3 total%4")
-                                     .arg(QString::fromLatin1(s->currentVerb),
-                                          QString::number(countListLines(body)),
-                                          humanBytes(sumListSizes(body)),
-                                          s->currentVerb == "UIDL" ? tr(" (sizes n/a)")
-                                                                   : QString()));
+                // LIST/UIDL without an argument enumerate the whole mailbox.
+                if (s->currentVerb == "LIST")
+                    emit logLine(tr("Mail → device: LIST lists %1 message(s), %2 total")
+                                     .arg(QString::number(countListLines(body)),
+                                          humanBytes(sumListSizes(body))));
+                else if (s->currentVerb == "UIDL")
+                    emit logLine(tr("Mail → device: UIDL lists %1 message(s)")
+                                     .arg(QString::number(countListLines(body))));
             }
             s->inMultiline = false;
             s->filterThis = false;
@@ -832,7 +880,10 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
                                                  : s->cmdQueue.takeFirst();
         if (line.startsWith("+OK") && (cmd.kind == PopReply::Multi || cmd.kind == PopReply::Retr)) {
             s->inMultiline = true;
-            s->filterThis = (cmd.kind == PopReply::Retr) && (m_slim || m_recode);
+            // Transform RETR bodies (slim and/or recode) and TOP header previews
+            // (recode only — the message list shows their Subject/From).
+            s->filterThis = (cmd.verb == "RETR" && (m_slim || m_recode))
+                         || (cmd.verb == "TOP"  && m_recode);
             s->currentVerb = cmd.verb;
             s->statusLine = line;
             s->multiBody.clear();
@@ -1051,8 +1102,12 @@ void MailInterceptor::closeSession(Session *s)
         s->up->abort();
         s->up->deleteLater();
     }
+    // Close the device leg gracefully: push out anything still buffered (e.g. the
+    // tail of a message being read slowly over the serial link) and send a FIN
+    // rather than a RST, so the client isn't cut off mid-download.
     s->client->disconnect(this);
-    s->client->abort();
+    s->client->flush();
+    s->client->disconnectFromHost();
     s->client->deleteLater();
 
     if (s->protocol == Protocol::Pop3 && m_slim)
