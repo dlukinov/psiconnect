@@ -364,6 +364,9 @@ void MainWindow::connectBackend()
             AppSettings::mailReportedSizeCeilingKb() * 1024);
         m_mailInterceptor->setDownloadWindow(AppSettings::mailLimitCount(),
                                              AppSettings::mailLimitDays());
+        // Recode to/from the device's code page (the same one the web proxy uses).
+        const QByteArray codePage = AppSettings::proxyCharset().toLatin1();
+        m_mailInterceptor->setRecoding(!codePage.isEmpty(), codePage);
 
         const bool mailUp = m_mailInterceptor->start();
         const bool dnsUp  = m_dnsSniffer->start();

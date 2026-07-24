@@ -250,6 +250,18 @@ reply reports the real slimmed size. Clients read each message to its end-of-mes
 marker regardless, so capping the advertised size never truncates anything. The Activity
 log shows the reported vs. real totals so it's clear what the device is being told.
 
+**Recoding (Unicode ↔ the device code page).** The Psion has no Unicode, so modern
+UTF-8 mail — bodies and RFC 2047 `Subject`/`From` headers — arrives as garbage, and
+anything the device sends in its 8-bit code page reaches the world as mojibake.
+PsiConnect recodes both ways: **incoming** POP3 mail is transcoded to the device code
+page (bodies and headers), and **outgoing** SMTP mail is transcoded from it back to
+UTF-8, with non-ASCII headers RFC 2047-encoded so servers accept them. It's independent
+of slimming and uses the same **device code page** as the web proxy
+(`AppSettings::proxyCharset()`, default **windows-1251**; set under Settings → Web proxy,
+blank to pass mail through unchanged). Recoding to an 8-bit page is lossy for characters
+the page lacks (→ `?`) — unavoidable on a non-Unicode device — while the outgoing
+direction is lossless (UTF-8 is a superset).
+
 **Download window (limit how much mail the device sees).** The Psion's client can't ask
 for "only recent" or "only the newest" mail, so PsiConnect can. Set a **count** ("only
 download the newest N messages") and/or an **age** ("from the last N days"); the device

@@ -254,8 +254,13 @@ void MailInterceptor::setSlimming(bool on, const MailMessageFilter::Options &opt
 
 bool MailInterceptor::mediatePop3(const Session *s) const
 {
-    return (m_slim || m_limitCount > 0 || m_limitDays > 0)
+    return (m_slim || m_recode || m_limitCount > 0 || m_limitDays > 0)
            && s->protocol == Protocol::Pop3;
+}
+
+bool MailInterceptor::mediateSmtp(const Session *s) const
+{
+    return m_recode && s->protocol == Protocol::Smtp;
 }
 
 bool MailInterceptor::start()
@@ -481,6 +486,9 @@ void MailInterceptor::onClientReadyRead(Session *s)
     } else if (mediatePop3(s)) {
         // Parse and forward the device's POP3 commands (framing, number windowing).
         feedDeviceCommands(s, data);
+    } else if (mediateSmtp(s)) {
+        // Parse SMTP; recode the DATA payload from the device code page to UTF-8.
+        feedSmtpCommands(s, data);
     } else {
         s->up->write(data);   // other protocols / no mediation: straight relay
     }
@@ -496,6 +504,8 @@ void MailInterceptor::flushToUpstream(Session *s)
     s->pending.clear();
     if (mediatePop3(s))
         feedDeviceCommands(s, held);
+    else if (mediateSmtp(s))
+        feedSmtpCommands(s, held);
     else
         s->up->write(held);
 }
@@ -571,6 +581,57 @@ void MailInterceptor::feedDeviceCommands(Session *s, const QByteArray &data)
         s->up->write(outLine);
     }
     s->cmdBuf.remove(0, pos);   // keep only the trailing partial line
+}
+
+void MailInterceptor::feedSmtpCommands(Session *s, const QByteArray &data)
+{
+    // Collecting the DATA payload: buffer until the dot terminator, then recode the
+    // whole message from the device code page to UTF-8 and forward it.
+    if (s->smtpInData) {
+        s->smtpBody += data;
+        int term = s->smtpBody.indexOf("\r\n.\r\n");
+        int msgLen, after;
+        if (s->smtpBody.startsWith(".\r\n")) { msgLen = 0; after = 3; }  // empty message
+        else if (term >= 0)                 { msgLen = term + 2; after = term + 5; }
+        else return;                                                    // need more bytes
+
+        const QByteArray message = s->smtpBody.left(msgLen);
+        const QByteArray rest    = s->smtpBody.mid(after);
+        s->smtpBody.clear();
+        s->smtpInData = false;
+
+        const QByteArray raw     = MailMessageFilter::dotUnstuff(message);
+        const QByteArray recoded = MailMessageFilter::recodeOutgoing(raw, m_deviceCharset);
+        s->up->write(MailMessageFilter::dotStuff(recoded) + ".\r\n");
+        emit logLine(tr("Mail → server: recoded an outgoing message (%1 → UTF-8)")
+                         .arg(QString::fromLatin1(m_deviceCharset)));
+
+        if (!rest.isEmpty()) feedSmtpCommands(s, rest);   // pipelined next command
+        return;
+    }
+
+    s->cmdBuf += data;
+    int pos = 0;
+    forever {
+        const int nl = s->cmdBuf.indexOf('\n', pos);
+        if (nl < 0) break;
+        const QByteArray line = s->cmdBuf.mid(pos, nl + 1 - pos);
+        pos = nl + 1;
+
+        const QByteArray verb = line.trimmed().left(4).toUpper();
+        s->up->write(line);   // forward the command verbatim
+
+        if (verb == "DATA") {
+            // The device waits for the server's 354 before sending the body, so the
+            // rest of the buffer (usually empty) belongs to the body.
+            s->smtpInData = true;
+            const QByteArray rest = s->cmdBuf.mid(pos);
+            s->cmdBuf.clear();
+            if (!rest.isEmpty()) { pos = 0; feedSmtpCommands(s, rest); }
+            return;
+        }
+    }
+    s->cmdBuf.remove(0, pos);
 }
 
 void MailInterceptor::startProbe(Session *s)
@@ -715,8 +776,12 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
             if (s->filterThis) {
                 const int original = s->multiBody.size();
                 qint64 saved = 0;
+                // Recoding runs even with slimming off; when off, don't strip.
+                MailMessageFilter::Options fo = m_filterOpts;
+                fo.targetCharset = m_recode ? m_deviceCharset : QByteArray();
+                if (!m_slim) { fo.stripHtml = false; fo.stripAttachmentsOverKb = 0; }
                 const QByteArray raw = MailMessageFilter::dotUnstuff(s->multiBody);
-                const QByteArray slim = MailMessageFilter::slim(raw, m_filterOpts, &saved);
+                const QByteArray slim = MailMessageFilter::slim(raw, fo, &saved);
                 const QByteArray stuffed = MailMessageFilter::dotStuff(slim);
                 // Report the real slimmed size in the RETR "+OK <octets>" line so the
                 // device's per-message expectation matches what it actually receives.
@@ -767,7 +832,7 @@ void MailInterceptor::pumpPop3Downstream(Session *s, const QByteArray &data)
                                                  : s->cmdQueue.takeFirst();
         if (line.startsWith("+OK") && (cmd.kind == PopReply::Multi || cmd.kind == PopReply::Retr)) {
             s->inMultiline = true;
-            s->filterThis = (cmd.kind == PopReply::Retr);
+            s->filterThis = (cmd.kind == PopReply::Retr) && (m_slim || m_recode);
             s->currentVerb = cmd.verb;
             s->statusLine = line;
             s->multiBody.clear();

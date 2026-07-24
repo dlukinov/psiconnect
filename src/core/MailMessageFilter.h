@@ -40,6 +40,19 @@ public:
     static QByteArray slim(const QByteArray &message, const Options &opt,
                            qint64 *bytesSaved = nullptr);
 
+    /**
+     * Recode a message the device is *sending* from its 8-bit code page to UTF-8:
+     * text parts (using each part's declared charset, or @p deviceCharset when none
+     * is declared) become UTF-8, and non-ASCII Subject/From/… headers are RFC 2047
+     * encoded so modern servers accept them. Attachments are left untouched.
+     *
+     * Like slim(), operates on the *un-dot-stuffed* message; the caller re-applies
+     * dotStuff(). Returns the input unchanged if @p deviceCharset is empty or the
+     * message can't be parsed.
+     */
+    static QByteArray recodeOutgoing(const QByteArray &message,
+                                     const QByteArray &deviceCharset);
+
     // POP3 dot-stuffing (RFC 1939 §3, "byte-stuffing"). Pure and directly tested:
     // a line beginning with '.' is sent with an extra leading '.', and the reader
     // strips it back off. Getting this wrong silently corrupts mail.

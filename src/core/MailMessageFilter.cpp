@@ -6,6 +6,8 @@
 #include <QTextCodec>
 #include <QTextDocument>
 
+#include <functional>
+
 namespace {
 
 const char *const kCRLF = "\r\n";
@@ -102,6 +104,7 @@ QByteArray withContentHeaders(const QByteArray &headers,
     if (!haveMime) out += "MIME-Version: 1.0\r\n";
     out += "Content-Type: " + contentType + kCRLF;
     out += "Content-Transfer-Encoding: " + cte + kCRLF;
+    if (out.endsWith(kCRLF)) out.chop(2);   // headers carry no trailing blank line
     return out;
 }
 
@@ -133,6 +136,7 @@ QByteArray replaceContentHeaders(const QByteArray &outer, const QByteArray &inne
     }
     if (!haveMime) out += "MIME-Version: 1.0\r\n";
     out += inner;
+    if (out.endsWith(kCRLF)) out.chop(2);
     return out;
 }
 
@@ -194,6 +198,100 @@ QByteArray recodeText(const QByteArray &bytes, const QByteArray &srcCharset,
     }
     if (usedCharset) *usedCharset = "UTF-8";
     return text.toUtf8();
+}
+
+// ── RFC 2047 encoded-word headers ───────────────────────────────────────────
+
+// Decode a header value's =?charset?B/Q?…?= words to Unicode. Whitespace between
+// two adjacent encoded words is dropped (per the spec); other text is kept.
+QString decodeRfc2047(const QByteArray &value)
+{
+    QString out;
+    int i = 0;
+    bool prevWasWord = false;
+    while (i < value.size()) {
+        const int start = value.indexOf("=?", i);
+        const QByteArray between = start < 0 ? value.mid(i) : value.mid(i, start - i);
+        if (start < 0) { out += QString::fromLatin1(between); break; }
+
+        const int q1  = value.indexOf('?', start + 2);
+        const int q2  = q1 >= 0 ? value.indexOf('?', q1 + 1) : -1;
+        const int end = q2 >= 0 ? value.indexOf("?=", q2 + 1) : -1;
+        if (end < 0) { out += QString::fromLatin1(value.mid(i)); break; }
+
+        // Text before this word: drop it if it's just the gap between two words.
+        if (!(prevWasWord && between.trimmed().isEmpty()))
+            out += QString::fromLatin1(between);
+
+        const QByteArray cs   = value.mid(start + 2, q1 - (start + 2));
+        const QByteArray enc  = value.mid(q1 + 1, q2 - (q1 + 1)).toUpper();
+        QByteArray text = value.mid(q2 + 1, end - (q2 + 1));
+        QByteArray raw;
+        if (enc == "B")      raw = QByteArray::fromBase64(text);
+        else if (enc == "Q") { text.replace('_', " "); raw = decodeQuotedPrintable(text); }
+        else                 raw = text;
+        QTextCodec *codec = QTextCodec::codecForName(cs);
+        if (!codec) codec = QTextCodec::codecForName("UTF-8");
+        out += codec->toUnicode(raw);
+
+        i = end + 2;
+        prevWasWord = true;
+    }
+    return out;
+}
+
+// Encode text as one or more =?UTF-8?B?…?= words (folded so each stays short), or
+// return it as plain ASCII when it has no non-ASCII characters.
+QByteArray encodeRfc2047Utf8(const QString &text)
+{
+    bool ascii = true;
+    for (const QChar c : text) if (c.unicode() > 127) { ascii = false; break; }
+    if (ascii) return text.toLatin1();
+
+    QByteArray out;
+    QByteArray chunk;
+    const int kMaxRaw = 39;   // UTF-8 bytes per word → encoded word stays < 75 chars
+    for (const QChar c : text) {
+        const QByteArray u = QString(c).toUtf8();
+        if (chunk.size() + u.size() > kMaxRaw) {
+            out += (out.isEmpty() ? "" : "\r\n ") + QByteArray("=?UTF-8?B?")
+                   + chunk.toBase64() + "?=";
+            chunk.clear();
+        }
+        chunk += u;
+    }
+    if (!chunk.isEmpty())
+        out += (out.isEmpty() ? "" : "\r\n ") + QByteArray("=?UTF-8?B?")
+               + chunk.toBase64() + "?=";
+    return out;
+}
+
+bool isRewritableHeader(const QByteArray &nameLower)
+{
+    return nameLower == "subject" || nameLower == "from" || nameLower == "to"
+        || nameLower == "cc" || nameLower == "reply-to" || nameLower == "sender";
+}
+
+// Rebuild a header block, transforming the value of each address/subject header
+// through `xform`. Other headers are preserved (unfolded, which stays valid).
+QByteArray rewriteHeaderFields(const QByteArray &headers,
+                               const std::function<QByteArray(const QByteArray &)> &xform)
+{
+    QByteArray out;
+    for (const QByteArray &line : logicalHeaderLines(headers)) {
+        const int colon = line.indexOf(':');
+        if (colon > 0) {
+            const QByteArray name = line.left(colon).trimmed().toLower();
+            if (isRewritableHeader(name)) {
+                const QByteArray value = line.mid(colon + 1).trimmed();
+                out += line.left(colon) + ": " + xform(value) + kCRLF;
+                continue;
+            }
+        }
+        out += line + kCRLF;
+    }
+    if (out.endsWith(kCRLF)) out.chop(2);
+    return out;
 }
 
 // ── Attachment handling ─────────────────────────────────────────────────────
@@ -366,15 +464,90 @@ QByteArray MailMessageFilter::slim(const QByteArray &message, const Options &opt
         return message;
     }
 
-    const Entity out = process(in, opt);
-    QByteArray result = out.headers + "\r\n\r\n" + out.body;
+    Entity out = process(in, opt);
+
+    // Decode RFC 2047 words in Subject/From/… into the device code page, so the
+    // vintage client shows readable headers instead of "=?UTF-8?B?…?=".
+    if (!opt.targetCharset.isEmpty()) {
+        QTextCodec *dst = QTextCodec::codecForName(opt.targetCharset);
+        if (dst) {
+            out.headers = rewriteHeaderFields(out.headers, [dst](const QByteArray &v) {
+                return dst->fromUnicode(decodeRfc2047(v));
+            });
+        }
+    }
+
+    const QByteArray result = out.headers + "\r\n\r\n" + out.body;
 
     if (bytesSaved)
         *bytesSaved = message.size() > result.size() ? message.size() - result.size() : 0;
 
-    // Never make things worse: if the rewrite somehow grew the message, keep the
-    // original (slimming is meant to shrink, and a bigger message helps no one).
-    return result.size() < message.size() ? result : message;
+    // Always deliver the transformed message: recoding is a correctness fix (the
+    // device can't read UTF-8), and slimming only ever shrinks. The transform is
+    // conservative, so the result is never meaningfully larger.
+    return result;
+}
+
+// ── Outgoing (device → server): recode to UTF-8 ─────────────────────────────
+
+namespace {
+
+// Recode one entity the device is sending: text parts from their charset (or the
+// device code page if none is declared) to UTF-8; attachments pass through.
+Entity processOutgoing(const Entity &e, const QByteArray &deviceCharset)
+{
+    const QByteArray ct  = headerValue(e.headers, "Content-Type");
+    const QByteArray mt  = mediaType(ct);
+    const QByteArray cte = headerValue(e.headers, "Content-Transfer-Encoding");
+
+    if (mt.startsWith("multipart/")) {
+        const QByteArray boundary = typeParam(ct, "boundary");
+        if (boundary.isEmpty()) return e;
+        QList<Entity> parts = splitMultipart(e.body, boundary);
+        if (parts.isEmpty()) return e;
+        QList<Entity> out;
+        for (const Entity &p : parts)
+            out.append(processOutgoing(p, deviceCharset));
+        return { e.headers, joinMultipart(out, boundary) };
+    }
+
+    if (mt == "text/plain" || mt == "text/html" || (mt.isEmpty() && !e.body.isEmpty())) {
+        const QByteArray decoded = decodeCte(e.body, cte);
+        QByteArray srcCs = typeParam(ct, "charset");
+        if (srcCs.isEmpty()) srcCs = deviceCharset;      // device sends its code page
+        QTextCodec *src = QTextCodec::codecForName(srcCs);
+        if (!src) src = QTextCodec::codecForName(deviceCharset);
+        if (!src) return e;
+        const QByteArray utf8 = src->toUnicode(decoded).toUtf8();
+        const QByteArray type = (mt.isEmpty() ? QByteArray("text/plain") : mt)
+                                + "; charset=utf-8";
+        return { withContentHeaders(e.headers, type, "8bit"), utf8 };
+    }
+
+    return e;   // attachments / other parts unchanged
+}
+
+} // namespace
+
+QByteArray MailMessageFilter::recodeOutgoing(const QByteArray &message,
+                                             const QByteArray &deviceCharset)
+{
+    if (deviceCharset.isEmpty()) return message;
+    const Entity in = splitEntity(message);
+    if (in.headers.isEmpty()) return message;
+
+    Entity out = processOutgoing(in, deviceCharset);
+
+    // Encode non-ASCII Subject/From/… (raw device-charset bytes) as RFC 2047 UTF-8
+    // so servers and recipients accept them.
+    QTextCodec *src = QTextCodec::codecForName(deviceCharset);
+    if (src) {
+        out.headers = rewriteHeaderFields(out.headers, [src](const QByteArray &v) {
+            return encodeRfc2047Utf8(src->toUnicode(v));
+        });
+    }
+
+    return out.headers + "\r\n\r\n" + out.body;
 }
 
 QByteArray MailMessageFilter::dotStuff(const QByteArray &body)

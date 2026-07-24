@@ -462,6 +462,16 @@ void InternetShareWidget::buildMailGroup(QWidget *parent, QVBoxLayout *into)
     winRow->addStretch();
     layout->addLayout(winRow);
 
+    auto *recodeNote = new QLabel(
+        tr("Mail is recoded to/from the device code page (<b>%1</b>) so the Psion, which "
+           "has no Unicode, shows and sends readable text. Change the code page under "
+           "Settings → Web proxy; leave it blank to send mail through unchanged.")
+            .arg(AppSettings::proxyCharset().isEmpty() ? tr("off")
+                                                       : AppSettings::proxyCharset()), group);
+    recodeNote->setWordWrap(true);
+    recodeNote->setStyleSheet(QStringLiteral("color:#888;"));
+    layout->addWidget(recodeNote);
+
     auto *row = new QHBoxLayout;
     m_mailStatus = new QLabel(group);
     row->addWidget(m_mailStatus, 1);

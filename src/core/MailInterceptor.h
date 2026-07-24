@@ -71,6 +71,15 @@ public:
      */
     void setDownloadWindow(int count, int days) { m_limitCount = count; m_limitDays = days; }
 
+    /**
+     * Recode mail to/from the device's 8-bit code page (the Psion has no Unicode):
+     * incoming POP3 messages are recoded to @p deviceCharset (bodies + RFC 2047
+     * headers), outgoing SMTP messages are recoded from it to UTF-8. Independent of
+     * slimming. Pass an empty charset (or on=false) to leave mail byte-for-byte.
+     */
+    void setRecoding(bool on, const QByteArray &deviceCharset)
+    { m_recode = on && !deviceCharset.isEmpty(); m_deviceCharset = deviceCharset; }
+
     bool start();
     void stop();
     bool isRunning() const;
@@ -172,13 +181,21 @@ private:
         bool       inProbeMulti{false};///< inside a TOP reply body
         QByteArray probeBody;          ///< accumulated TOP headers
         QDateTime  cutoff;             ///< messages older than this are hidden
+
+        // Outgoing SMTP recoding.
+        bool       smtpInData{false};  ///< collecting the DATA payload
+        QByteArray smtpBody;           ///< accumulated (dot-stuffed) DATA payload
     };
 
     void onClientReadyRead(Session *s);
     void onUpstreamReadyRead(Session *s);
     void onUpstreamEncrypted(Session *s);
-    /** True when the POP3 stream is mediated (slimming and/or a download window). */
+    /** True when the POP3 stream is mediated (slimming, a window, and/or recoding). */
     bool mediatePop3(const Session *s) const;
+    /** True when the SMTP stream is mediated (recoding the outgoing message). */
+    bool mediateSmtp(const Session *s) const;
+    /** Parse the device's SMTP commands, recoding the DATA payload to UTF-8. */
+    void feedSmtpCommands(Session *s, const QByteArray &data);
     /** Parse device commands: place the window, translate numbers, forward upstream. */
     void feedDeviceCommands(Session *s, const QByteArray &data);
     /** Forward pending device bytes upstream once the tunnel is usable. */
@@ -212,6 +229,8 @@ private:
     int                        m_sizeCeiling{0};   ///< bytes; 0 = report real sizes
     int                        m_limitCount{0};    ///< newest-N window; 0 = no limit
     int                        m_limitDays{0};     ///< age window in days; 0 = no limit
+    bool                       m_recode{false};    ///< recode to/from the device code page
+    QByteArray                 m_deviceCharset;    ///< e.g. "windows-1251"
     MailMessageFilter::Options m_filterOpts;
 
     QHash<QTcpSocket *, Session *> m_byClient;
