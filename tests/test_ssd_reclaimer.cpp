@@ -330,6 +330,20 @@ int main()
         e.remote = "A:\\BIG"; e.local = "A/BIG"; e.size = 127000;
         CHECK(!SsdReclaimer::estimate({ e }, 128 * 1024, 0).fits);
     }
+    {   // The open-file check before a backup covers subfolders, minus exclusions.
+        Run r;
+        const QString old = QString::fromLatin1("A:\\WRD\\OLD\\\xCF\xD0\xC8.WRD");
+        auto list = [&](const QStringList &ex) {
+            QStringList l = DeviceManifest::filesToBackUp(&r.ssd, { "a" }, ex, "Windows-1251");
+            l.sort();
+            return l;
+        };
+        CHECK(list({}) == QStringList({ "A:\\LOCKED.OPA", "A:\\WRD\\NOTES.WRD", old, "A:\\ZERO.TXT" }));
+        CHECK(list({ "wrd" }) == QStringList({ "A:\\LOCKED.OPA", "A:\\ZERO.TXT" }));
+        CHECK(list({ "WRD/OLD", "*.TXT" }) == QStringList({ "A:\\LOCKED.OPA", "A:\\WRD\\NOTES.WRD" }));
+        r.ssd.media = MediaType::kROM;
+        CHECK(list({}).isEmpty());
+    }
     // Names survive the round trip, whatever the bytes are.
     for (const char *cp : { "", "Windows-1251", "IBM850" })
         for (int b = 1; b < 256; ++b) {

@@ -9,6 +9,7 @@
 #include <QEventLoop>
 #include <QMap>
 #include <QMessageBox>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QSet>
 #include <QTimer>
@@ -245,7 +246,8 @@ QStringList stopOwnersAndWait(RPCS *rpcs,
 }
 
 QList<OpenFileConflict> OpenFileGuard::findOpenFiles(PlpConnection *connection,
-                                                     const QStringList &remoteFiles)
+                                                     const QStringList &remoteFiles,
+                                                     const std::function<bool(int)> &progress)
 {
     QList<OpenFileConflict> out;
     if (!connection) return out;
@@ -271,7 +273,9 @@ QList<OpenFileConflict> OpenFileGuard::findOpenFiles(PlpConnection *connection,
     }
 
     QSet<QString> seen;
+    int index = 0;
     for (const QString &path : remoteFiles) {
+        if (progress && !progress(index++)) break;
         if (path.isEmpty()) continue;
         const QString key = path.toUpper();
         if (seen.contains(key)) continue;
@@ -340,7 +344,27 @@ bool OpenFileGuard::promptAndClose(QWidget *parent,
     QStringList toCheck = remoteFiles;
 
     forever {
-        const QList<OpenFileConflict> conflicts = findOpenFiles(connection, toCheck);
+        QList<OpenFileConflict> conflicts;
+        if (toCheck.size() > 20) {
+            // A whole drive can take a while over the serial link.
+            QProgressDialog dlg(QObject::tr("Checking for files that are open on the Psion…"),
+                                QObject::tr("Cancel"), 0, toCheck.size(), parent);
+            dlg.setWindowTitle(operationName);
+            dlg.setWindowModality(Qt::WindowModal);
+            dlg.setMinimumDuration(500);
+            bool stopped = false;
+            conflicts = findOpenFiles(connection, toCheck, [&](int i) {
+                dlg.setValue(i);   // runs the event loop, so the link may drop here
+                stopped = dlg.wasCanceled() || connection->rpcsHandle() != rpcs;
+                return !stopped;
+            });
+            if (stopped) {
+                if (errorMessage) *errorMessage = QObject::tr("Operation canceled.");
+                return false;
+            }
+        } else {
+            conflicts = findOpenFiles(connection, toCheck);
+        }
         if (conflicts.isEmpty()) return true;
 
         toCheck.clear();

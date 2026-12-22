@@ -65,7 +65,6 @@ private:
     };
 
     static int progressCallback(void *ctx, uint32_t total);
-    bool matchesExclude(const QString &path) const;
 
     bool buildBackupQueue(QList<TransferItem> &queue, QStringList &localDirsToCreate, QString &error);
     bool buildRestoreQueue(QList<TransferItem> &queue, QStringList &remoteDirsToCreate, QString &error);

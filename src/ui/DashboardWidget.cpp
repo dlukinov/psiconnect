@@ -5,6 +5,7 @@
 #include "core/InternetShareManager.h"
 #include "core/PlpConnection.h"
 #include "core/BackupManager.h"
+#include "core/DeviceManifest.h"
 #include "core/OpenFileGuard.h"
 #include "BackupConfigDialog.h"
 #include "BackupSelectionDialog.h"
@@ -18,6 +19,7 @@
 #include <QtConcurrent/QtConcurrentRun>
 #include <QLocale>
 
+#include <QApplication>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -41,42 +43,6 @@ struct DeviceBusyGuard {
     DeviceBusyGuard(const DeviceBusyGuard &) = delete;
     DeviceBusyGuard &operator=(const DeviceBusyGuard &) = delete;
 };
-
-void collectRemoteFilesRecursive(RFSV *fs, const QString &remotePath, QStringList *out)
-{
-    if (!fs || !out) return;
-
-    PlpDir entries;
-    const QByteArray pathBytes = remotePath.toLatin1();   // byte-exact device path
-    if (fs->dir(pathBytes.constData(), entries) != RFSV::E_PSI_GEN_NONE) return;
-
-    for (PlpDirent &entry : entries) {
-        const QString name = QString::fromLatin1(entry.getName()).trimmed();
-        if (name.isEmpty() || name == QLatin1String(".") || name == QLatin1String("..")) {
-            continue;
-        }
-
-        const QString childPath = remotePath + QLatin1Char('\\') + name;
-        const bool isDir = (entry.getAttr() & RFSV::PSI_A_DIR) != 0;
-        if (isDir) {
-            collectRemoteFilesRecursive(fs, childPath, out);
-        } else {
-            out->append(childPath);
-        }
-    }
-}
-
-QStringList enumerateBackupRemoteFiles(RFSV *fs, const QStringList &drives)
-{
-    QStringList files;
-    for (const QString &d : drives) {
-        const QString drive = d.trimmed().left(1).toUpper();
-        if (drive.isEmpty()) continue;
-        collectRemoteFilesRecursive(fs, drive + QLatin1String(":\\"), &files);
-    }
-    files.removeDuplicates();
-    return files;
-}
 
 }
 
@@ -459,7 +425,11 @@ void DashboardWidget::onBackupClicked()
     DeviceBusyGuard busyGuard(m_connectionManager);
 
     const QDateTime now = QDateTime::currentDateTime();
-    const QStringList remoteFiles = enumerateBackupRemoteFiles(fs, profile->backupDrives());
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const QStringList remoteFiles = DeviceManifest::filesToBackUp(
+        fs, profile->backupDrives(), profile->backupExcludePatterns(),
+        profile->filenameCodePage().toLatin1());
+    QApplication::restoreOverrideCursor();
     QString preflightError;
     QStringList skippedFiles;   // files the user chose to leave open (and skip)
     if (!OpenFileGuard::promptAndClose(this, m_connectionManager->connection(), tr("Backup"),

@@ -4,6 +4,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <functional>
+
 class QWidget;
 class PlpConnection;
 
@@ -22,8 +24,13 @@ struct OpenFileConflict {
 class OpenFileGuard
 {
 public:
+    /**
+     * @param progress called before each file with its index; return false to
+     *        stop early. Every file costs a round trip to the device.
+     */
     static QList<OpenFileConflict> findOpenFiles(PlpConnection *connection,
-                                                 const QStringList &remoteFiles);
+                                                 const QStringList &remoteFiles,
+                                                 const std::function<bool(int)> &progress = {});
 
     /**
      * Make sure none of @p remoteFiles is open on the device before an operation.

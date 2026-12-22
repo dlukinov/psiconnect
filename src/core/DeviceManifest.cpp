@@ -1,6 +1,7 @@
 #include "DeviceManifest.h"
 
 #include "Enum.h"
+#include "drive.h"
 #include "plpdirent.h"
 #include "rfsv.h"
 
@@ -9,6 +10,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QObject>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QTextCodec>
 
@@ -119,6 +121,50 @@ bool DeviceManifest::scanDrive(RFSV *fs, char drive, const QByteArray &codePage,
     out.clear();
     const QString letter(QLatin1Char(static_cast<char>(toupper(drive))));
     return scanDir(fs, letter + QLatin1String(":\\"), letter, codePage, out, error, cancelled);
+}
+
+bool DeviceManifest::matchesExclude(const QStringList &patterns, const QString &path)
+{
+    for (const QString &pattern : patterns) {
+        const QRegularExpression rx(QRegularExpression::wildcardToRegularExpression(pattern),
+                                    QRegularExpression::CaseInsensitiveOption);
+        if (rx.match(path).hasMatch()) return true;
+    }
+    return false;
+}
+
+QStringList DeviceManifest::filesToBackUp(RFSV *fs, const QStringList &drives,
+                                          const QStringList &excludePatterns,
+                                          const QByteArray &codePage)
+{
+    QStringList files;
+    for (const QString &d : drives) {
+        if (d.trimmed().isEmpty()) continue;
+        const char letter = d.trimmed().at(0).toUpper().toLatin1();
+        Drive info;
+        if (fs->devinfo(letter, info) == RFSV::E_PSI_GEN_NONE
+            && info.getMediaType() == MediaType::kROM)
+            continue;
+
+        QList<DeviceEntry> entries;
+        QString ignored;
+        scanDrive(fs, letter, codePage, entries, ignored);
+
+        QString excludedDir;   // entries are listed parents first
+        for (const DeviceEntry &e : qAsConst(entries)) {
+            if (!excludedDir.isEmpty() && e.remote.startsWith(excludedDir)) continue;
+            // Same forms as the backup matches: "A:\\DIR\\" and "DIR" without the drive.
+            const QString remote = e.isDir ? e.remote + QLatin1Char('\\') : e.remote;
+            if (matchesExclude(excludePatterns, remote)
+                || matchesExclude(excludePatterns, e.local.mid(2))) {
+                if (e.isDir) excludedDir = remote;
+                continue;
+            }
+            if (!e.isDir) files.append(e.remote);
+        }
+    }
+    files.removeDuplicates();
+    return files;
 }
 
 bool DeviceManifest::sameTime(uint32_t a, uint32_t b)

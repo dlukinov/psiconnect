@@ -4,6 +4,7 @@
 #include <QList>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 
 #include <cstdint>
 #include <functional>
@@ -45,6 +46,18 @@ QByteArray deviceName(const QString &localName, const QByteArray &codePage);
 bool scanDrive(RFSV *fs, char drive, const QByteArray &codePage,
                QList<DeviceEntry> &out, QString &error,
                const std::function<bool()> &cancelled = {});
+
+/** Whether @p path matches one of the wildcard @p patterns, ignoring case. */
+bool matchesExclude(const QStringList &patterns, const QString &path);
+
+/**
+ * Device paths of the files a backup of @p drives would copy, i.e. without
+ * excluded files and folders. ROM drives are left out: nothing can hold a file
+ * there open for writing. A drive that can't be read completely contributes
+ * what was found; the backup itself reports the error.
+ */
+QStringList filesToBackUp(RFSV *fs, const QStringList &drives,
+                          const QStringList &excludePatterns, const QByteArray &codePage);
 
 /**
  * Put back the modification time and the read-only/hidden/system attributes

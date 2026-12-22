@@ -13,7 +13,6 @@
 #include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
-#include <QRegularExpression>
 #include <QtConcurrent>
 
 #include <algorithm>
@@ -84,16 +83,6 @@ int BackupTransferDialog::progressCallback(void *ctx, uint32_t total)
     return dlg->isCancelled() ? 0 : 1;
 }
 
-bool BackupTransferDialog::matchesExclude(const QString &path) const
-{
-    for (const QString &pattern : m_excludePatterns) {
-        QRegularExpression rx(QRegularExpression::wildcardToRegularExpression(pattern),
-                              QRegularExpression::CaseInsensitiveOption);
-        if (rx.match(path).hasMatch()) return true;
-    }
-    return false;
-}
-
 bool BackupTransferDialog::scanRemoteDir(const QString &remoteDir,
                                          const QString &localDriveRoot,
                                          const QString &relativePosixPath,
@@ -123,7 +112,8 @@ bool BackupTransferDialog::scanRemoteDir(const QString &remoteDir,
             ? localName
             : (relativePosixPath + QLatin1Char('/') + localName);
 
-        if (matchesExclude(childRemote) || matchesExclude(childRelPosix)) {
+        if (DeviceManifest::matchesExclude(m_excludePatterns, childRemote)
+            || DeviceManifest::matchesExclude(m_excludePatterns, childRelPosix)) {
             continue;
         }
         // Files the user chose to skip because they're open on the device.
