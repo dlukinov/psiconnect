@@ -85,8 +85,9 @@ QString ownerFromProcessList(processList &running, const QString &path)
     // NAME (e.g. "DATA" for DATA.DBF, "AGENDA" for AGENDA.AGN) is the only clue.
     PsiProcess *looseHit = nullptr;
     for (PsiProcess &proc : running) {
-        const QString args = QString::fromLocal8Bit(proc.getArgs()).toUpper();
-        const QString name = QString::fromLocal8Bit(proc.getName()).trimmed().toUpper();
+        // Device paths are byte-exact Latin-1 throughout, so decode the same way.
+        const QString args = QString::fromLatin1(proc.getArgs()).toUpper();
+        const QString name = QString::fromLatin1(proc.getName()).trimmed().toUpper();
 
         if (!args.isEmpty() && args.contains(upPath)) {   // precise full-path match
             const QString id = processIdFromPsiProcess(proc);
@@ -279,7 +280,7 @@ QList<OpenFileConflict> OpenFileGuard::findOpenFiles(PlpConnection *connection,
         // Confirm the file is open (NCP_STOP_FILE). Its returned "owner" is the
         // document path, not a stoppable name, so we don't use it directly.
         char owner[256] = {0};
-        const QByteArray bytes = path.toLocal8Bit();
+        const QByteArray bytes = path.toLatin1();
         const Enum<RFSV::errs> fuserErr = rpcs->fuser(bytes.constData(), owner, sizeof(owner));
         const QString fuserOwner = (fuserErr == RFSV::E_PSI_GEN_NONE)
                                        ? normalizeProcessName(owner) : QString();

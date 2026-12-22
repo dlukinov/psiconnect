@@ -36,6 +36,7 @@ private slots:
     void onGetFile();
     void onPutFile();
     void onDeleteFile();
+    void onReclaimSsd();
     void onCodePageChanged(int index);
 
 private:
@@ -75,6 +76,7 @@ private:
     QPushButton  *m_getBtn;
     QPushButton  *m_putBtn;
     QPushButton  *m_deleteBtn;
+    QPushButton  *m_reclaimBtn;
     QLabel       *m_statusLabel;
     QProgressBar *m_progressBar;
     QComboBox    *m_codePageCombo;

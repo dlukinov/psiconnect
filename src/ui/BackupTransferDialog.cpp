@@ -5,6 +5,7 @@
 
 #include <QBoxLayout>
 #include <QDir>
+#include <QDebug>
 #include <QDirIterator>
 #include <QFileInfo>
 #include <QFuture>
@@ -23,6 +24,7 @@ BackupTransferDialog::BackupTransferDialog(RFSV *fs,
                                            const QStringList &excludePatterns,
                                            const QString &basePath,
                                            const QStringList &skipFiles,
+                                           const QByteArray &codePage,
                                            QWidget *parent)
     : QDialog(parent)
     , m_fs(fs)
@@ -30,6 +32,7 @@ BackupTransferDialog::BackupTransferDialog(RFSV *fs,
     , m_drives(drives)
     , m_excludePatterns(excludePatterns)
     , m_basePath(basePath)
+    , m_codePage(codePage)
     , m_statusLabel(new QLabel(this))
     , m_overallBar(new QProgressBar(this))
     , m_fileBar(new QProgressBar(this))
@@ -100,23 +103,25 @@ bool BackupTransferDialog::scanRemoteDir(const QString &remoteDir,
 {
     PlpDir entries;
     const QString pattern = remoteDir + QLatin1String("*");
-    const Enum<RFSV::errs> err = m_fs->dir(pattern.toStdString().c_str(), entries);
+    const Enum<RFSV::errs> err = m_fs->dir(pattern.toLatin1().constData(), entries);
     if (err != RFSV::E_PSI_GEN_NONE) {
         error = tr("Failed to list %1: %2").arg(remoteDir, QString::fromStdString(err.toString()));
         return false;
     }
 
-    for (const auto &entry : entries) {
+    for (auto &entry : entries) {
         if (m_cancelFlag.load()) return false;
 
-        const QString name = QString::fromStdString(entry.getName());
+        // Device paths stay byte-exact (Latin-1); only the PC name is decoded.
+        const QString name = QString::fromLatin1(entry.getName());
         if (name == QLatin1String(".") || name == QLatin1String("..")) continue;
 
+        const QString localName = DeviceManifest::localName(entry.getName(), m_codePage);
         const bool isDir = (entry.getAttr() & RFSV::PSI_A_DIR) != 0;
         const QString childRemote = isDir ? (remoteDir + name + QLatin1Char('\\')) : (remoteDir + name);
         const QString childRelPosix = relativePosixPath.isEmpty()
-            ? name
-            : (relativePosixPath + QLatin1Char('/') + name);
+            ? localName
+            : (relativePosixPath + QLatin1Char('/') + localName);
 
         if (matchesExclude(childRemote) || matchesExclude(childRelPosix)) {
             continue;
@@ -126,7 +131,16 @@ bool BackupTransferDialog::scanRemoteDir(const QString &remoteDir,
             continue;
         }
 
+        DeviceEntry known;
+        known.remote = remoteDir + name;
+        known.local = QFileInfo(localDriveRoot).fileName() + QLatin1Char('/') + childRelPosix;
+        known.isDir = isDir;
+        known.size = isDir ? 0 : entry.getSize();
+        known.siboTime = entry.getPsiTime().getSiboTime();
+        known.attr = entry.getAttr();
+
         if (isDir) {
+            m_dirEntries.append(known);
             const QString localDir = QDir::cleanPath(localDriveRoot + QLatin1Char('/') + childRelPosix);
             localDirs.append(localDir);
             if (!scanRemoteDir(childRemote, localDriveRoot, childRelPosix, queue, localDirs, error)) {
@@ -141,6 +155,7 @@ bool BackupTransferDialog::scanRemoteDir(const QString &remoteDir,
             item.destination = QDir::cleanPath(localDriveRoot + QLatin1Char('/') + childRelPosix);
             item.size = entry.getSize();
             item.displayName = childRelPosix;
+            item.entry = known;
             queue.append(item);
         }
     }
@@ -188,8 +203,15 @@ bool BackupTransferDialog::buildRestoreQueue(QList<TransferItem> &queue, QString
             const QString relPosix = QDir(localDrivePath)
                 .relativeFilePath(fi.absoluteFilePath())
                 .replace(QLatin1Char('\\'), QLatin1Char('/'));
-            const QString remoteRel = QString(relPosix).replace(QLatin1Char('/'), QLatin1Char('\\'));
-            const QString remotePath = remoteDriveRoot + remoteRel;
+            // Older backups have no manifest: work out the device name instead.
+            const DeviceEntry known =
+                m_manifest.value(driveInfo.fileName() + QLatin1Char('/') + relPosix);
+            QString remotePath = known.remote;
+            if (remotePath.isEmpty()) {
+                const QString remoteRel = QString(relPosix).replace(QLatin1Char('/'), QLatin1Char('\\'));
+                remotePath = remoteDriveRoot
+                    + QString::fromLatin1(DeviceManifest::deviceName(remoteRel, m_codePage));
+            }
 
             if (fi.isDir()) {
                 remoteDirsToCreate.append(remotePath + QLatin1Char('\\'));
@@ -199,6 +221,7 @@ bool BackupTransferDialog::buildRestoreQueue(QList<TransferItem> &queue, QString
                 item.destination = remotePath;
                 item.size = fi.size();
                 item.displayName = driveLetter + QLatin1String("/") + relPosix;
+                item.entry = known;
                 queue.append(item);
             }
         }
@@ -227,6 +250,15 @@ void BackupTransferDialog::runWorker()
     QStringList dirs;
     QString error;
 
+    // Dates and attributes are only carried over on SIBO.
+    const bool sibo = m_fs->getProtocolVersion() == 3;
+    if (m_mode == Mode::Restore) {
+        QList<DeviceEntry> known;
+        DeviceManifest::load(m_basePath, known);
+        for (const DeviceEntry &e : known) m_manifest.insert(e.local, e);
+    }
+    QList<DeviceEntry> saved;
+
     const bool queueOk = (m_mode == Mode::Backup)
         ? buildBackupQueue(queue, dirs, error)
         : buildRestoreQueue(queue, dirs, error);
@@ -253,7 +285,7 @@ void BackupTransferDialog::runWorker()
         if (m_mode == Mode::Backup) {
             QDir().mkpath(d);
         } else {
-            const Enum<RFSV::errs> e = m_fs->mkdir(d.toStdString().c_str());
+            const Enum<RFSV::errs> e = m_fs->mkdir(d.toLatin1().constData());
             Q_UNUSED(e);
         }
     }
@@ -275,9 +307,9 @@ void BackupTransferDialog::runWorker()
         if (m_mode == Mode::Backup) {
             const QFileInfo outFi(item.destination);
             QDir().mkpath(outFi.absolutePath());
-            e = m_fs->copyFromPsion(item.source.toStdString().c_str(), item.destination.toStdString().c_str(), this, &BackupTransferDialog::progressCallback);
+            e = m_fs->copyFromPsion(item.source.toLatin1().constData(), QFile::encodeName(item.destination).constData(), this, &BackupTransferDialog::progressCallback);
         } else {
-            e = m_fs->copyToPsion(item.source.toStdString().c_str(), item.destination.toStdString().c_str(), this, &BackupTransferDialog::progressCallback);
+            e = m_fs->copyToPsion(QFile::encodeName(item.source).constData(), item.destination.toLatin1().constData(), this, &BackupTransferDialog::progressCallback);
         }
 
         if (e != RFSV::E_PSI_GEN_NONE) {
@@ -288,6 +320,11 @@ void BackupTransferDialog::runWorker()
                                                    QString::fromStdString(e.toString())));
         } else {
             m_doneFiles++;
+            if (m_mode == Mode::Backup)
+                saved.append(item.entry);
+            else if (sibo && !item.entry.remote.isEmpty()
+                     && !DeviceManifest::restoreMetadata(m_fs, item.entry))
+                qWarning() << "Restore: date or attributes not set on" << item.displayName;
         }
 
         m_doneBytes += item.size;   // keep overall progress honest either way
@@ -297,6 +334,9 @@ void BackupTransferDialog::runWorker()
         }
         idx++;
     }
+
+    if (m_mode == Mode::Backup && sibo && !DeviceManifest::save(m_basePath, m_dirEntries + saved))
+        qWarning() << "Backup: couldn't save dates and attributes in" << m_basePath;
 
     if (!m_cancelFlag.load()) {
         m_doneBytes = m_totalBytes;

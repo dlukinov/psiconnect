@@ -55,3 +55,8 @@ target_link_libraries(plp_static PUBLIC Threads::Threads)
 set(PLPTOOLS_INCLUDE_DIR ${PLPTOOLS_DIR})
 
 add_subdirectory(src)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()

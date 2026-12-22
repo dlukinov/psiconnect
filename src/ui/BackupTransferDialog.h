@@ -1,7 +1,10 @@
 #pragma once
 
+#include "core/DeviceManifest.h"
+
 #include <QDialog>
 #include <QFutureWatcher>
+#include <QHash>
 #include <QSet>
 #include <QStringList>
 #include <atomic>
@@ -24,6 +27,7 @@ public:
     /**
      * @param skipFiles device paths to leave out of the transfer entirely — used
      *        for files the user chose to skip because they're open on the Psion.
+     * @param codePage code page of the device's file names (empty = Latin-1).
      */
     BackupTransferDialog(RFSV *fs,
                          Mode mode,
@@ -31,6 +35,7 @@ public:
                          const QStringList &excludePatterns,
                          const QString &basePath,
                          const QStringList &skipFiles,
+                         const QByteArray &codePage,
                          QWidget *parent = nullptr);
     ~BackupTransferDialog() override;
 
@@ -56,6 +61,7 @@ private:
         QString destination;
         qulonglong size{0};
         QString displayName;
+        DeviceEntry entry;   // remote is empty when nothing is known about it
     };
 
     static int progressCallback(void *ctx, uint32_t total);
@@ -79,6 +85,9 @@ private:
     QSet<QString> m_skipFiles;   // upper-cased device paths to leave out
     QStringList m_failedFiles;   // files that errored; the run continues past them
     QString m_basePath;
+    QByteArray m_codePage;
+    QList<DeviceEntry> m_dirEntries;          // folders seen by a backup
+    QHash<QString, DeviceEntry> m_manifest;   // by local path, for a restore
 
     QLabel *m_statusLabel;
     QProgressBar *m_overallBar;

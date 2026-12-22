@@ -47,11 +47,11 @@ void collectRemoteFilesRecursive(RFSV *fs, const QString &remotePath, QStringLis
     if (!fs || !out) return;
 
     PlpDir entries;
-    const QByteArray pathBytes = remotePath.toLocal8Bit();
+    const QByteArray pathBytes = remotePath.toLatin1();   // byte-exact device path
     if (fs->dir(pathBytes.constData(), entries) != RFSV::E_PSI_GEN_NONE) return;
 
     for (PlpDirent &entry : entries) {
-        const QString name = QString::fromStdString(entry.getName()).trimmed();
+        const QString name = QString::fromLatin1(entry.getName()).trimmed();
         if (name.isEmpty() || name == QLatin1String(".") || name == QLatin1String("..")) {
             continue;
         }
@@ -477,6 +477,7 @@ void DashboardWidget::onBackupClicked()
                              profile->backupExcludePatterns(),
                              backupDir,
                              skippedFiles,
+                             profile->filenameCodePage().toLatin1(),
                              this);
     dlg.exec();
 
@@ -550,6 +551,7 @@ void DashboardWidget::onRestoreClicked()
                              {},
                              selectedBackup,
                              {},          // nothing to skip on restore
+                             profile->filenameCodePage().toLatin1(),
                              this);
     dlg.exec();
 
