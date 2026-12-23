@@ -444,6 +444,7 @@ void FileManagerWidget::launchTransferDialog(RFSV *fs, const QStringList &source
     auto *dlg = new FileTransferDialog(fs, sources, destDir, m_codePage, this);
     dlg->exec();
     delete dlg;
+    m_connectionManager->notifyDeviceContentsChanged();
     // Refresh drives to show the uploaded files, then restore the selection to the
     // upload destination (a full refresh otherwise clears it).
     refreshDrives();
@@ -644,6 +645,7 @@ void FileManagerWidget::onDeleteFile()
     }
 
     if (deletedCount > 0) {
+        m_connectionManager->notifyDeviceContentsChanged();
         refreshDrives();
         m_statusLabel->setText(tr("Deleted %1 item(s).").arg(deletedCount));
     }

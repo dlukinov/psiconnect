@@ -261,3 +261,10 @@ bool ConnectionManager::isNcpdPortInUse(int port)
     sock.abort();
     return inUse;
 }
+
+void ConnectionManager::setDeviceBusy(bool busy)
+{
+    const bool finished = m_deviceBusy && !busy;
+    m_deviceBusy = busy;
+    if (finished) emit deviceContentsChanged();
+}

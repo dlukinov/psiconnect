@@ -71,6 +71,10 @@ DashboardWidget::DashboardWidget(ProfileManager *pm,
     refreshProfiles();
     connect(m_infoWatcher, &QFutureWatcher<DeviceInfoWidget::DeviceData>::finished,
             this, &DashboardWidget::onDeviceInfoReady);
+    // Drives can change size, free space or usability under any page (a restore,
+    // an SSD reclaim, uploads in the File Manager): the drive list must follow.
+    connect(m_connectionManager, &ConnectionManager::deviceContentsChanged,
+            this, &DashboardWidget::markInfoStale);
 
     // Reflect Internet-share state on the Share button.
     connect(m_shareManager, &InternetShareManager::shareStarting, this,
@@ -314,8 +318,35 @@ void DashboardWidget::onDeviceConnected(PdaProfile *profile)
     QTimer::singleShot(400, this, &DashboardWidget::fetchDeviceInfo);
 }
 
+void DashboardWidget::markInfoStale()
+{
+    if (!m_connectionManager->isConnected()) return;
+    m_infoStale = true;
+    // Not straight away: whoever signalled may still be finishing on the device,
+    // and the connection takes one user at a time.
+    QTimer::singleShot(0, this, &DashboardWidget::refreshIfStale);
+}
+
+void DashboardWidget::refreshIfStale()
+{
+    // Only while on screen: a fetch behind another page could run into what
+    // that page is doing on the device.
+    if (!m_infoStale || !isVisible() || !m_connectionManager->isConnected()) return;
+    if (m_infoWatcher->isRunning()) return;   // onDeviceInfoReady() comes back here
+    m_infoStale = false;
+    m_infoRetryCount = 0;
+    fetchDeviceInfo();
+}
+
+void DashboardWidget::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    refreshIfStale();
+}
+
 void DashboardWidget::onDeviceDisconnected()
 {
+    m_infoStale = false;
     m_deviceInfoWidget->clear();
     m_statusLabel->setText(tr("<span style='color:gray'>&#9679; Not connected</span>"));
     updateButtons();
@@ -805,5 +836,7 @@ void DashboardWidget::onDeviceInfoReady()
     if (data.drives.isEmpty() && m_infoRetryCount < 3) {
         ++m_infoRetryCount;
         QTimer::singleShot(800, this, &DashboardWidget::fetchDeviceInfo);
+        return;
     }
+    refreshIfStale();   // something changed while this fetch was running
 }
