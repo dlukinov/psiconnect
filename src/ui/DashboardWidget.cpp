@@ -10,6 +10,7 @@
 #include "BackupConfigDialog.h"
 #include "BackupSelectionDialog.h"
 #include "BackupTransferDialog.h"
+#include "FileListMessage.h"
 
 #include "rpcs.h"
 #include "rfsv.h"
@@ -454,22 +455,21 @@ void DashboardWidget::onBackupClicked()
     if (!dlg.isCancelled()) {
         BackupManager::writeMetadata(backupDir, profile->name(), now, profile->backupDrives(), false);
         BackupManager::applyRetention(profile, profile->backupLimit());
-        QString doneMsg = tr("Backup completed:\n%1").arg(backupDir);
-        if (!skippedFiles.isEmpty()) {
-            doneMsg += tr("\n\nSkipped %n file(s) that were open on the device:\n%1", "",
-                          skippedFiles.size())
-                           .arg(skippedFiles.join(QStringLiteral("\n")));
-        }
         const QStringList failed = dlg.failedFiles();
-        if (!failed.isEmpty()) {
-            doneMsg += tr("\n\n%n file(s) could not be transferred (in use on the device?):"
-                          "\n%1", "", failed.size())
-                           .arg(failed.join(QStringLiteral("\n")));
+        if (skippedFiles.isEmpty() && failed.isEmpty()) {
+            QMessageBox::information(this, tr("Backup"), tr("Backup completed:\n%1").arg(backupDir));
+        } else {
+            QList<QStringList> rows;
+            for (const QString &f : qAsConst(skippedFiles))
+                rows.append({ f, tr("Skipped: open on the Psion") });
+            for (const QString &f : failed)
+                rows.append({ f, tr("Couldn't be copied (in use on the Psion?)") });
+            FileListMessage::inform(this, failed.isEmpty() ? QMessageBox::Information
+                                                           : QMessageBox::Warning,
+                tr("Backup"),
+                tr("Backup completed, but %n file(s) are not in it.", "", rows.size()),
+                tr("The backup is in:\n%1").arg(backupDir), { tr("File"), tr("Reason") }, rows);
         }
-        if (failed.isEmpty())
-            QMessageBox::information(this, tr("Backup"), doneMsg);
-        else
-            QMessageBox::warning(this, tr("Backup"), doneMsg);
     }
 }
 
@@ -527,10 +527,12 @@ void DashboardWidget::onRestoreClicked()
 
     const QStringList failed = dlg.failedFiles();
     if (!dlg.isCancelled() && !failed.isEmpty()) {
-        QMessageBox::warning(this, tr("Restore"),
-            tr("%n file(s) could not be restored (in use on the device?):\n%1", "",
-               failed.size())
-                .arg(failed.join(QStringLiteral("\n"))));
+        QList<QStringList> rows;
+        for (const QString &f : failed) rows.append({ f });
+        FileListMessage::inform(this, QMessageBox::Warning, tr("Restore"),
+            tr("%n file(s) could not be restored.", "", failed.size()),
+            tr("They may be in use on the Psion. Everything else was restored."),
+            { tr("File") }, rows);
     }
 }
 

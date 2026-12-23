@@ -134,13 +134,16 @@ public:
         SsdReclaimer::Device d;
         d.fs = this;
         d.formatOpen = [this](char, int &h, int &n) -> Err { h = 7; n = 10; return R::E_PSI_GEN_NONE; };
+        // As on a real SIBO: progress is any value >= 0, the end is EOF.
         d.formatRead = [this](int) -> Err {
+            if (steps == 10) { steps = 0; return R::E_PSI_FILE_EOF; }
             usable = false;
             nodes.clear();
             if (formatUntilFailure == 0) return R::E_PSI_FILE_DISC;
             if (formatUntilFailure > 0) --formatUntilFailure;
-            if (++steps == 10) { steps = 0; usable = true; used = 90; ++formats; }
-            return R::E_PSI_GEN_NONE;
+            if (++steps == 10) { usable = true; used = 90; ++formats; }
+            // 0, 40, -96 (a byte above 127, read as signed): all progress.
+            return static_cast<R::errs>(steps % 3 == 2 ? -96 : steps % 3 * 40);
         };
         return d;
     }
@@ -281,6 +284,46 @@ int main()
         SsdReclaimer e(dev, "Windows-1251", {});
         CHECK(!e.formatAndRestore(r.job, r.error, r.warnings));
         CHECK(same(r.original, r.ssd.nodes));
+        CHECK(SsdReclaimer::unfinishedJobs(r.tmp.path()).isEmpty());
+    }
+    {   // The Psion accepts the format, then turns down the first step: drive locked.
+        Run r;
+        CHECK(r.prepare());
+        auto dev = r.ssd.device();
+        dev.formatRead = [](int) -> Err { return R::E_PSI_FILE_LOCKED; };
+        SsdReclaimer e(dev, "Windows-1251", {});
+        CHECK(!e.formatAndRestore(r.job, r.error, r.warnings));
+        CHECK(same(r.original, r.ssd.nodes));
+        CHECK(r.error.contains("Nothing was erased"));
+        CHECK(r.job.phase == SsdReclaimer::Phase::BackedUp);
+        CHECK(SsdReclaimer::unfinishedJobs(r.tmp.path()).isEmpty());
+    }
+    {   // Step 1 fails with a SIBO code plptools has no name for: battery too low.
+        Run r;
+        CHECK(r.prepare());
+        auto dev = r.ssd.device();
+        dev.formatRead = [](int) -> Err { return static_cast<R::errs>(-25); };
+        SsdReclaimer e(dev, "Windows-1251", {});
+        CHECK(!e.formatAndRestore(r.job, r.error, r.warnings));
+        CHECK(r.error.contains("-25") && r.error.contains("batteries"));
+        CHECK(!r.error.contains("OUT-OF-RANGE"));
+        CHECK(r.error.contains("Nothing was erased"));
+        CHECK(SsdReclaimer::unfinishedJobs(r.tmp.path()).isEmpty());
+    }
+    {   // Left "formatting" by an earlier attempt that erased nothing; still locked.
+        Run r;
+        CHECK(r.prepare());
+        r.job.phase = SsdReclaimer::Phase::Formatting;
+        CHECK(SsdReclaimer::saveJob(r.job));
+        const auto jobs = SsdReclaimer::unfinishedJobs(r.tmp.path());
+        CHECK(jobs.size() == 1);
+        r.job = jobs.value(0);
+        auto dev = r.ssd.device();
+        dev.formatOpen = [](char, int &, int &) -> Err { return R::E_PSI_FILE_LOCKED; };
+        SsdReclaimer e(dev, "Windows-1251", {});
+        CHECK(!e.resume(r.job, r.error, r.warnings));
+        CHECK(same(r.original, r.ssd.nodes));
+        CHECK(r.error.contains("Nothing was erased"));
         CHECK(SsdReclaimer::unfinishedJobs(r.tmp.path()).isEmpty());
     }
     for (int step = 0; step < 10; ++step) {   // Format dies at each step.

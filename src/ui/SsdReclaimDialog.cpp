@@ -5,6 +5,7 @@
 #include "core/OpenFileGuard.h"
 #include "core/PdaProfile.h"
 #include "core/PlpConnection.h"
+#include "FileListMessage.h"
 
 #include "drive.h"
 #include "rpcs.h"
@@ -286,11 +287,12 @@ void SsdReclaimDialog::startBackup()
     }
     if (!batteryAllows()) return;
 
-    QStringList files;
-    for (const DeviceEntry &e : qAsConst(m_job.entries))
-        if (!e.isDir) files.append(e.remote);
-    // No "skip" option here: a skipped file would be erased by the format.
-    if (!OpenFileGuard::promptAndClose(this, m_cm->connection(), windowTitle(), files)) return;
+    // The Psion won't format a drive any program has files open on, so ask it
+    // which programs those are, before spending minutes on a backup. There is no
+    // "skip": a file left open would be erased by the format.
+    if (!OpenFileGuard::promptCloseDriveUsers(this, m_cm->connection(), windowTitle(),
+                                              m_job.drive))
+        return;
 
     m_job.dir = BackupManager::backupRootPath(m_profile) + QLatin1Char('/')
                 + BackupManager::sanitizeDeviceName(m_profile->name())
@@ -321,8 +323,13 @@ void SsdReclaimDialog::confirmAndRewrite()
     box.setDefaultButton(box.addButton(QMessageBox::Cancel));
     box.exec();
     if (box.clickedButton() == go) {
-        run(Step::Rewrite);
-        return;
+        // An app may have been opened while the backup ran.
+        if (!m_cm->isConnected()
+            || OpenFileGuard::promptCloseDriveUsers(this, m_cm->connection(), windowTitle(),
+                                                    m_job.drive)) {
+            run(Step::Rewrite);
+            return;
+        }
     }
     m_text->setText(tr("The SSD was not changed. The backup was kept in:<br>%1")
                         .arg(m_job.dir.toHtmlEscaped()));
@@ -348,7 +355,16 @@ void SsdReclaimDialog::showInterrupted(const QString &reason)
     m_action->setText(formatting ? tr("Format and Restore") : tr("Continue"));
     m_action->disconnect();
     connect(m_action, &QPushButton::clicked, this, [this]() {
-        if (!m_cm->isConnected() || batteryAllows()) run(Step::Resume);
+        if (!m_cm->isConnected()) {
+            run(Step::Resume);   // reports the missing connection
+            return;
+        }
+        if (!batteryAllows()) return;
+        if (m_job.phase == SsdReclaimer::Phase::Formatting
+            && !OpenFileGuard::promptCloseDriveUsers(this, m_cm->connection(), windowTitle(),
+                                                     m_job.drive))
+            return;
+        run(Step::Resume);
     });
     m_action->show();
     m_close->setText(tr("Close"));
@@ -371,12 +387,26 @@ void SsdReclaimDialog::showDone()
     html += tr("<p>All files are back on the SSD. The backup was kept in:<br>%1</p>")
                 .arg(m_job.dir.toHtmlEscaped());
     if (!m_warnings.isEmpty()) {
-        QStringList shown = m_warnings.mid(0, 8);
-        if (m_warnings.size() > shown.size())
-            shown.append(tr("… and %1 more").arg(m_warnings.size() - shown.size()));
-        html += tr("<p>Not everything could be restored exactly:<br>%1</p>")
-                    .arg(shown.join(QLatin1Char('\n')).toHtmlEscaped()
-                             .replace(QLatin1Char('\n'), QLatin1String("<br>")));
+        // Could be every file (say, if no date would stick), so the details go
+        // in a list of their own rather than in this page.
+        html += tr("<p>Not everything could be restored exactly. Press Show List to see "
+                   "what is different.</p>");
+        m_action->setText(tr("Show List…"));
+        m_action->disconnect();
+        connect(m_action, &QPushButton::clicked, this, [this]() {
+            QList<QStringList> rows;
+            for (const QString &w : qAsConst(m_warnings)) {
+                const int sep = w.lastIndexOf(QStringLiteral(": "));
+                rows.append(sep > 0 ? QStringList{ w.left(sep), w.mid(sep + 2) }
+                                    : QStringList{ w, QString() });
+            }
+            FileListMessage::inform(this, QMessageBox::Information, windowTitle(),
+                tr("Not everything could be restored exactly."),
+                tr("Their contents were restored. The backup on this PC still has the "
+                   "original dates and attributes."),
+                { tr("File"), tr("Problem") }, rows);
+        });
+        m_action->show();
     }
     m_text->setText(html);
     m_close->setText(tr("Close"));

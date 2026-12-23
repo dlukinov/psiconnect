@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <sstream>
 
 #include "bufferarray.h"
 #include "bufferstore.h"
@@ -240,6 +241,48 @@ Enum<RFSV::errs> RPCS::queryProgram(const char *program) {
         return RFSV::E_PSI_FILE_DISC;
     }
     return getResponse(a, true);
+}
+
+Enum<RFSV::errs> RPCS::queryDrive(char drive, processList &ret) {
+    BufferStore a;
+    ret.clear();
+    a.addByte(toupper(drive));
+    if (!sendCommand(RPCS::QUERY_DRIVE, a)) {
+        return RFSV::E_PSI_FILE_DISC;
+    }
+    Enum<RFSV::errs> res = getResponse(a, false);
+    if (res != RFSV::E_PSI_GEN_NONE) {
+        return res;
+    }
+    // Repeated pairs of "name.$pid" and arguments, as in queryPrograms.
+    int l = a.getLen();
+    while (l > 0) {
+        const char *s = a.getString(0);
+        int sl = strlen(s) + 1;
+        l -= sl;
+        a.discardFirstBytes(sl);
+        int pid = 0;
+        char *p;
+        if ((p = strstr((char *)s, ".$"))) {
+            *p = '\0'; p += 2;
+            sscanf(p, "%d", &pid);
+        }
+        PsiProcess proc(pid, s, a.getString(0), false);
+        ret.push_back(proc);
+        sl = strlen(a.getString(0)) + 1;
+        l -= sl;
+        a.discardFirstBytes(sl);
+    }
+    for (processList::iterator i = ret.begin(); i != ret.end(); i++) {
+        // Not getProcId(): it returns a pointer into a string it has destroyed.
+        ostringstream id;
+        id << i->getName() << ".$" << i->getPID();
+        string cmdline;
+        if (getCmdLine(id.str().c_str(), cmdline) == RFSV::E_PSI_GEN_NONE) {
+            i->setArgs(cmdline + " " + i->getArgs());
+        }
+    }
+    return res;
 }
 
 Enum<RFSV::errs> RPCS::queryPrograms(processList &ret) {

@@ -3,6 +3,7 @@
 #include "drive.h"
 #include "plpdirent.h"
 
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -45,7 +46,22 @@ const char *phaseName(SsdReclaimer::Phase p)
     return "";
 }
 
-QString text(const Enum<RFSV::errs> &e) { return QString::fromStdString(e.toString()); }
+QString text(const Enum<RFSV::errs> &e)
+{
+    const int code = static_cast<int>(static_cast<RFSV::errs>(e));
+    // SIBO codes plptools has no name for (see Psionics ERRCODES); it would
+    // print them all as "[OUT-OF-RANGE]".
+    switch (code) {
+    case -10: return QObject::tr("no memory left, error -10");
+    case -24: return QObject::tr("battery too low for sound, error -24");
+    case -25: return QObject::tr("battery too low for Flash, error -25");
+    default: break;
+    }
+    const QString name = QString::fromStdString(e.toString());
+    if (name.contains(QLatin1String("OUT-OF-RANGE")))
+        return QObject::tr("error %1").arg(code);
+    return QObject::tr("%1, error %2").arg(name).arg(code);
+}
 
 bool sameContents(const QString &a, const QString &b)
 {
@@ -217,16 +233,26 @@ bool SsdReclaimer::formatAndRestore(Job &job, QString &error, QStringList &warni
 
     // The confirmation may have been on screen for a while: make sure this is
     // still the same SSD with the same files.
-    Job now;
-    now.drive = job.drive;
-    if (!scan(now, error)) return false;
-    if (now.capacity != job.capacity || now.freeBefore != job.freeBefore
-        || now.volume != job.volume || !sameEntries(now.entries, job.entries)) {
-        error = QObject::tr("The SSD changed after the backup was made. Nothing was erased; "
-                            "please start again.");
+    if (!untouched(job, &error)) {
+        if (error.isEmpty())
+            error = QObject::tr("The SSD changed after the backup was made. Nothing was erased; "
+                                "please start again.");
         return false;
     }
     return format(job, error) && restore(job, error, warnings);
+}
+
+bool SsdReclaimer::untouched(const Job &job, QString *error)
+{
+    Job now;
+    now.drive = job.drive;
+    QString scanError;
+    if (!scan(now, scanError)) {
+        if (error) *error = scanError;
+        return false;
+    }
+    return now.capacity == job.capacity && now.freeBefore == job.freeBefore
+           && now.volume == job.volume && sameEntries(now.entries, job.entries);
 }
 
 bool SsdReclaimer::sameEntries(const QList<DeviceEntry> &a, const QList<DeviceEntry> &b)
@@ -300,23 +326,64 @@ bool SsdReclaimer::format(Job &job, QString &error)
     int handle = 0;
     int count = 0;
     Enum<RFSV::errs> err = m_dev.formatOpen(job.drive, handle, count);
+    qInfo().noquote() << "[SsdReclaimer] format open" << QString(QLatin1Char(job.drive))
+                      << "err=" << static_cast<int>(static_cast<RFSV::errs>(err))
+                      << "handle=" << handle << "steps=" << count;
+    QString failure;
     if (err != RFSV::E_PSI_GEN_NONE || count <= 0) {
-        // Opening alone doesn't alter the SSD.
-        job.phase = previous;
-        saveJob(job);
-        error = QObject::tr("The Psion refused to format %1: (%2).")
-                    .arg(QLatin1Char(job.drive)).arg(text(err));
-        if (previous == Phase::BackedUp) error += QObject::tr(" Nothing was erased.");
-        return false;
-    }
-    for (int i = 0; i < count; ++i) {
-        err = m_dev.formatRead(handle);
-        if (err != RFSV::E_PSI_GEN_NONE) {
-            error = QObject::tr("Formatting stopped at step %1 of %2 (%3).")
-                        .arg(i + 1).arg(count).arg(text(err));
-            return false;
+        failure = QObject::tr("The Psion refused to format %1: (%2).")
+                      .arg(QLatin1Char(job.drive)).arg(text(err));
+    } else {
+        // Each step reports progress as any value >= 0, and the end of the format
+        // as E_PSI_FILE_EOF (PLIB Reference, p_read on a P_FFORMAT channel).
+        // Treating progress as failure, and stopping there, is what corrupts an
+        // SSD: never give up on a format for anything but a real error. The end
+        // normally comes on the call after the counted ones; allow a few more in
+        // case the count is off.
+        for (int step = 0; step < count + 16; ++step) {
+            err = m_dev.formatRead(handle);
+            const int code = static_cast<int>(static_cast<RFSV::errs>(err));
+            if (step < 3 || code < 0 || step + 1 >= count)
+                qInfo().noquote() << "[SsdReclaimer] format step" << step + 1 << "of" << count
+                                  << "returned" << code;
+            if (code == RFSV::E_PSI_FILE_EOF) break;
+            // The status arrives as one signed byte, so a progress value above
+            // 127 reads as negative. The Psion's file and device errors run from
+            // -1 to -69 (Psionics ERRCODES); nothing below that is a format error.
+            if (code < 0 && code >= -69) {
+                // Past the counted steps the format is done; the Psion may have
+                // ended it without saying so. The check below settles it.
+                if (step >= count) break;
+                failure = QObject::tr("Formatting stopped at step %1 of %2 (%3).")
+                              .arg(step + 1).arg(count).arg(text(err));
+                break;
+            }
+            report(what, static_cast<quint64>(qMin(step + 1, count)),
+                   static_cast<quint64>(count));
         }
-        report(what, static_cast<quint64>(i + 1), static_cast<quint64>(count));
+    }
+    if (!failure.isEmpty()) {
+        error = failure;
+        const int code = static_cast<int>(static_cast<RFSV::errs>(err));
+        if (code == -25 || code == -24) {
+            error += QObject::tr(" Writing to a Flash SSD needs strong batteries: put in "
+                                 "fresh ones or plug in the mains adapter, then try again.");
+        } else if (err == RFSV::E_PSI_FILE_LOCKED || err == RFSV::E_PSI_GEN_INUSE) {
+            error += QObject::tr(" Something on the Psion is using drive %1:, such as an app "
+                                 "installed there, a document open from it, or a font or "
+                                 "keyboard file loaded from it. Close it, then try again.")
+                         .arg(QLatin1Char(job.drive));
+        }
+        // The Psion may turn a format down before erasing anything, even after
+        // accepting it (a locked drive fails the first step). If every file is
+        // still there, as it was, the SSD is not half-formatted: say so, rather
+        // than leave a job that insists on formatting it again.
+        if (untouched(job)) {
+            job.phase = Phase::BackedUp;
+            saveJob(job);
+            error += QObject::tr(" Nothing was erased.");
+        }
+        return false;
     }
 
     Drive info;

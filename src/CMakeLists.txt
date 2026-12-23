@@ -54,6 +54,7 @@ set(SOURCES
     ui/BackupSelectionDialog.cpp
     ui/BackupTransferDialog.cpp
     ui/SsdReclaimDialog.cpp
+    ui/FileListMessage.cpp
     ui/LogsWidget.cpp
     ui/InternetShareWidget.cpp
     ui/OrganizerWidget.cpp
@@ -117,6 +118,7 @@ set(HEADERS
     ui/BackupSelectionDialog.h
     ui/BackupTransferDialog.h
     ui/SsdReclaimDialog.h
+    ui/FileListMessage.h
     ui/LogsWidget.h
     ui/InternetShareWidget.h
     ui/ViewUtils.h

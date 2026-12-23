@@ -95,6 +95,8 @@ private:
     bool checkBackup(const Job &job, QString &error) const;
     bool rightSsdInserted(const Job &job, QString &error);
     static bool sameEntries(const QList<DeviceEntry> &a, const QList<DeviceEntry> &b);
+    /** Whether the SSD still holds exactly what @p job backed up. */
+    bool untouched(const Job &job, QString *error = nullptr);
     bool format(Job &job, QString &error);
     bool restore(Job &job, QString &error, QStringList &warnings);
     bool verify(const Job &job, QString &error, QStringList &warnings);

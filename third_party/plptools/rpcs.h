@@ -326,6 +326,19 @@ public:
     Enum<RFSV::errs> queryPrograms(processList &ret);
 
     /**
+     * Retrieves the programs that have files open on one drive (NCP_QUERY_DRIVE).
+     *
+     * SIBO only: the EPOC variant lists every program, whatever drive it uses.
+     * The args member is filled in as by @ref queryPrograms.
+     *
+     * @param drive The drive letter, e.g. 'B'.
+     * @param ret The programs are returned here.
+     *
+     * @returns A psion error code. 0 = Ok.
+     */
+    Enum<RFSV::errs> queryDrive(char drive, processList &ret);
+
+    /**
     * Retrieves the command line of a running process.
     *
     * This function works with both SIBO and EPOC.

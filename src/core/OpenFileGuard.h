@@ -51,4 +51,20 @@ public:
                                const QStringList &remoteFiles,
                                QString *errorMessage = nullptr,
                                QStringList *skippedFiles = nullptr);
+
+    /**
+     * Make sure no program on a SIBO device has files open on @p drive, which a
+     * format needs: the device refuses to format a drive in use ("locked").
+     *
+     * Asks the device itself which programs are using the drive (NCP_QUERY_DRIVE),
+     * offers to close the ordinary apps among them, and otherwise lets the user
+     * close them on the device and retry. System processes are listed but never
+     * stopped. If the device can't say, returns true and leaves it to the format.
+     *
+     * @return true to proceed, false if the user cancelled.
+     */
+    static bool promptCloseDriveUsers(QWidget *parent,
+                                      PlpConnection *connection,
+                                      const QString &operationName,
+                                      char drive);
 };
