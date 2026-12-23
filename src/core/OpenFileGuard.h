@@ -4,6 +4,8 @@
 #include <QString>
 #include <QStringList>
 
+#include <functional>
+
 class QWidget;
 class PlpConnection;
 
@@ -22,8 +24,13 @@ struct OpenFileConflict {
 class OpenFileGuard
 {
 public:
+    /**
+     * @param progress called before each file with its index; return false to
+     *        stop early. Every file costs a round trip to the device.
+     */
     static QList<OpenFileConflict> findOpenFiles(PlpConnection *connection,
-                                                 const QStringList &remoteFiles);
+                                                 const QStringList &remoteFiles,
+                                                 const std::function<bool(int)> &progress = {});
 
     /**
      * Make sure none of @p remoteFiles is open on the device before an operation.
@@ -44,4 +51,20 @@ public:
                                const QStringList &remoteFiles,
                                QString *errorMessage = nullptr,
                                QStringList *skippedFiles = nullptr);
+
+    /**
+     * Make sure no program on a SIBO device has files open on @p drive, which a
+     * format needs: the device refuses to format a drive in use ("locked").
+     *
+     * Asks the device itself which programs are using the drive (NCP_QUERY_DRIVE),
+     * offers to close the ordinary apps among them, and otherwise lets the user
+     * close them on the device and retry. System processes are listed but never
+     * stopped. If the device can't say, returns true and leaves it to the format.
+     *
+     * @return true to proceed, false if the user cancelled.
+     */
+    static bool promptCloseDriveUsers(QWidget *parent,
+                                      PlpConnection *connection,
+                                      const QString &operationName,
+                                      char drive);
 };

@@ -5,10 +5,12 @@
 #include "core/InternetShareManager.h"
 #include "core/PlpConnection.h"
 #include "core/BackupManager.h"
+#include "core/DeviceManifest.h"
 #include "core/OpenFileGuard.h"
 #include "BackupConfigDialog.h"
 #include "BackupSelectionDialog.h"
 #include "BackupTransferDialog.h"
+#include "FileListMessage.h"
 
 #include "rpcs.h"
 #include "rfsv.h"
@@ -18,6 +20,7 @@
 #include <QtConcurrent/QtConcurrentRun>
 #include <QLocale>
 
+#include <QApplication>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -41,42 +44,6 @@ struct DeviceBusyGuard {
     DeviceBusyGuard(const DeviceBusyGuard &) = delete;
     DeviceBusyGuard &operator=(const DeviceBusyGuard &) = delete;
 };
-
-void collectRemoteFilesRecursive(RFSV *fs, const QString &remotePath, QStringList *out)
-{
-    if (!fs || !out) return;
-
-    PlpDir entries;
-    const QByteArray pathBytes = remotePath.toLocal8Bit();
-    if (fs->dir(pathBytes.constData(), entries) != RFSV::E_PSI_GEN_NONE) return;
-
-    for (PlpDirent &entry : entries) {
-        const QString name = QString::fromStdString(entry.getName()).trimmed();
-        if (name.isEmpty() || name == QLatin1String(".") || name == QLatin1String("..")) {
-            continue;
-        }
-
-        const QString childPath = remotePath + QLatin1Char('\\') + name;
-        const bool isDir = (entry.getAttr() & RFSV::PSI_A_DIR) != 0;
-        if (isDir) {
-            collectRemoteFilesRecursive(fs, childPath, out);
-        } else {
-            out->append(childPath);
-        }
-    }
-}
-
-QStringList enumerateBackupRemoteFiles(RFSV *fs, const QStringList &drives)
-{
-    QStringList files;
-    for (const QString &d : drives) {
-        const QString drive = d.trimmed().left(1).toUpper();
-        if (drive.isEmpty()) continue;
-        collectRemoteFilesRecursive(fs, drive + QLatin1String(":\\"), &files);
-    }
-    files.removeDuplicates();
-    return files;
-}
 
 }
 
@@ -104,6 +71,10 @@ DashboardWidget::DashboardWidget(ProfileManager *pm,
     refreshProfiles();
     connect(m_infoWatcher, &QFutureWatcher<DeviceInfoWidget::DeviceData>::finished,
             this, &DashboardWidget::onDeviceInfoReady);
+    // Drives can change size, free space or usability under any page (a restore,
+    // an SSD reclaim, uploads in the File Manager): the drive list must follow.
+    connect(m_connectionManager, &ConnectionManager::deviceContentsChanged,
+            this, &DashboardWidget::markInfoStale);
 
     // Reflect Internet-share state on the Share button.
     connect(m_shareManager, &InternetShareManager::shareStarting, this,
@@ -347,8 +318,35 @@ void DashboardWidget::onDeviceConnected(PdaProfile *profile)
     QTimer::singleShot(400, this, &DashboardWidget::fetchDeviceInfo);
 }
 
+void DashboardWidget::markInfoStale()
+{
+    if (!m_connectionManager->isConnected()) return;
+    m_infoStale = true;
+    // Not straight away: whoever signalled may still be finishing on the device,
+    // and the connection takes one user at a time.
+    QTimer::singleShot(0, this, &DashboardWidget::refreshIfStale);
+}
+
+void DashboardWidget::refreshIfStale()
+{
+    // Only while on screen: a fetch behind another page could run into what
+    // that page is doing on the device.
+    if (!m_infoStale || !isVisible() || !m_connectionManager->isConnected()) return;
+    if (m_infoWatcher->isRunning()) return;   // onDeviceInfoReady() comes back here
+    m_infoStale = false;
+    m_infoRetryCount = 0;
+    fetchDeviceInfo();
+}
+
+void DashboardWidget::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    refreshIfStale();
+}
+
 void DashboardWidget::onDeviceDisconnected()
 {
+    m_infoStale = false;
     m_deviceInfoWidget->clear();
     m_statusLabel->setText(tr("<span style='color:gray'>&#9679; Not connected</span>"));
     updateButtons();
@@ -459,7 +457,11 @@ void DashboardWidget::onBackupClicked()
     DeviceBusyGuard busyGuard(m_connectionManager);
 
     const QDateTime now = QDateTime::currentDateTime();
-    const QStringList remoteFiles = enumerateBackupRemoteFiles(fs, profile->backupDrives());
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const QStringList remoteFiles = DeviceManifest::filesToBackUp(
+        fs, profile->backupDrives(), profile->backupExcludePatterns(),
+        profile->filenameCodePage().toLatin1());
+    QApplication::restoreOverrideCursor();
     QString preflightError;
     QStringList skippedFiles;   // files the user chose to leave open (and skip)
     if (!OpenFileGuard::promptAndClose(this, m_connectionManager->connection(), tr("Backup"),
@@ -477,28 +479,28 @@ void DashboardWidget::onBackupClicked()
                              profile->backupExcludePatterns(),
                              backupDir,
                              skippedFiles,
+                             profile->filenameCodePage().toLatin1(),
                              this);
     dlg.exec();
 
     if (!dlg.isCancelled()) {
         BackupManager::writeMetadata(backupDir, profile->name(), now, profile->backupDrives(), false);
         BackupManager::applyRetention(profile, profile->backupLimit());
-        QString doneMsg = tr("Backup completed:\n%1").arg(backupDir);
-        if (!skippedFiles.isEmpty()) {
-            doneMsg += tr("\n\nSkipped %n file(s) that were open on the device:\n%1", "",
-                          skippedFiles.size())
-                           .arg(skippedFiles.join(QStringLiteral("\n")));
-        }
         const QStringList failed = dlg.failedFiles();
-        if (!failed.isEmpty()) {
-            doneMsg += tr("\n\n%n file(s) could not be transferred (in use on the device?):"
-                          "\n%1", "", failed.size())
-                           .arg(failed.join(QStringLiteral("\n")));
+        if (skippedFiles.isEmpty() && failed.isEmpty()) {
+            QMessageBox::information(this, tr("Backup"), tr("Backup completed:\n%1").arg(backupDir));
+        } else {
+            QList<QStringList> rows;
+            for (const QString &f : qAsConst(skippedFiles))
+                rows.append({ f, tr("Skipped: open on the Psion") });
+            for (const QString &f : failed)
+                rows.append({ f, tr("Couldn't be copied (in use on the Psion?)") });
+            FileListMessage::inform(this, failed.isEmpty() ? QMessageBox::Information
+                                                           : QMessageBox::Warning,
+                tr("Backup"),
+                tr("Backup completed, but %n file(s) are not in it.", "", rows.size()),
+                tr("The backup is in:\n%1").arg(backupDir), { tr("File"), tr("Reason") }, rows);
         }
-        if (failed.isEmpty())
-            QMessageBox::information(this, tr("Backup"), doneMsg);
-        else
-            QMessageBox::warning(this, tr("Backup"), doneMsg);
     }
 }
 
@@ -550,15 +552,18 @@ void DashboardWidget::onRestoreClicked()
                              {},
                              selectedBackup,
                              {},          // nothing to skip on restore
+                             profile->filenameCodePage().toLatin1(),
                              this);
     dlg.exec();
 
     const QStringList failed = dlg.failedFiles();
     if (!dlg.isCancelled() && !failed.isEmpty()) {
-        QMessageBox::warning(this, tr("Restore"),
-            tr("%n file(s) could not be restored (in use on the device?):\n%1", "",
-               failed.size())
-                .arg(failed.join(QStringLiteral("\n"))));
+        QList<QStringList> rows;
+        for (const QString &f : failed) rows.append({ f });
+        FileListMessage::inform(this, QMessageBox::Warning, tr("Restore"),
+            tr("%n file(s) could not be restored.", "", failed.size()),
+            tr("They may be in use on the Psion. Everything else was restored."),
+            { tr("File") }, rows);
     }
 }
 
@@ -831,5 +836,7 @@ void DashboardWidget::onDeviceInfoReady()
     if (data.drives.isEmpty() && m_infoRetryCount < 3) {
         ++m_infoRetryCount;
         QTimer::singleShot(800, this, &DashboardWidget::fetchDeviceInfo);
+        return;
     }
+    refreshIfStale();   // something changed while this fetch was running
 }

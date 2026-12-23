@@ -59,13 +59,22 @@ public:
      * (device-info polling, etc.) must defer while this is true.
      */
     bool isDeviceBusy() const { return m_deviceBusy; }
-    void setDeviceBusy(bool busy) { m_deviceBusy = busy; }
+    /** Ending a busy spell emits deviceContentsChanged(): the operation may have written. */
+    void setDeviceBusy(bool busy);
+
+    /** For changes made without setDeviceBusy (e.g. File Manager uploads and deletes). */
+    void notifyDeviceContentsChanged() { emit deviceContentsChanged(); }
 
 signals:
     void deviceConnected(PdaProfile *profile);
     void deviceDisconnected();
     void statusMessage(const QString &message);
     void errorOccurred(const QString &message);
+    /**
+     * A device operation finished or files on the device changed, so drive
+     * sizes, free space or even whether a drive is usable may be different.
+     */
+    void deviceContentsChanged();
 
 private slots:
     void onNcpdStarted();

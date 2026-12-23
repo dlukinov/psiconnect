@@ -7,6 +7,8 @@
 #include "FileTransferDialog.h"
 #include "GetTransferDialog.h"
 #include "MultiSelectFileDialog.h"
+#include "SsdReclaimDialog.h"
+#include "core/BackupManager.h"
 
 #include "rfsv.h"
 #include "plpdirent.h"
@@ -19,6 +21,7 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QLabel>
 #include <QMessageBox>
 #include <QProgressBar>
@@ -100,11 +103,15 @@ void FileManagerWidget::setupUi()
     m_getBtn     = new QPushButton(tr("Download"), this);
     m_putBtn     = new QPushButton(tr("Upload"), this);
     m_deleteBtn  = new QPushButton(tr("Delete"), this);
+    m_reclaimBtn = new QPushButton(tr("Reclaim SSD Space…"), this);
+    m_reclaimBtn->setToolTip(tr("See how much space deleted files still take up on a Flash SSD, "
+                                "and recover it (SIBO devices)."));
 
     toolbar->addWidget(m_refreshBtn);
     toolbar->addWidget(m_getBtn);
     toolbar->addWidget(m_putBtn);
     toolbar->addWidget(m_deleteBtn);
+    toolbar->addWidget(m_reclaimBtn);
     toolbar->addStretch();
 
     // Filename code page: device filenames are single-byte on SIBO (and 8-bit on
@@ -164,6 +171,7 @@ void FileManagerWidget::setupUi()
     connect(m_getBtn,    &QPushButton::clicked, this, &FileManagerWidget::onGetFile);
     connect(m_putBtn,    &QPushButton::clicked, this, &FileManagerWidget::onPutFile);
     connect(m_deleteBtn, &QPushButton::clicked, this, &FileManagerWidget::onDeleteFile);
+    connect(m_reclaimBtn, &QPushButton::clicked, this, &FileManagerWidget::onReclaimSsd);
     connect(m_codePageCombo, QOverload<int>::of(&QComboBox::activated),
             this, &FileManagerWidget::onCodePageChanged);
 }
@@ -204,6 +212,8 @@ void FileManagerWidget::onDeviceConnected()
 {
     m_refreshBtn->setEnabled(true);
     m_putBtn->setEnabled(true);
+    RFSV *fs = m_connectionManager->connection()->rfsvHandle();
+    m_reclaimBtn->setEnabled(fs && fs->getProtocolVersion() == 3);   // SIBO only
     m_codePageCombo->setEnabled(true);
     syncCodePageFromProfile();
     refreshDrives();
@@ -216,6 +226,7 @@ void FileManagerWidget::onDeviceDisconnected()
     m_getBtn->setEnabled(false);
     m_putBtn->setEnabled(false);
     m_deleteBtn->setEnabled(false);
+    m_reclaimBtn->setEnabled(false);
     m_statusLabel->setText(tr("Not connected."));
 }
 
@@ -433,6 +444,7 @@ void FileManagerWidget::launchTransferDialog(RFSV *fs, const QStringList &source
     auto *dlg = new FileTransferDialog(fs, sources, destDir, m_codePage, this);
     dlg->exec();
     delete dlg;
+    m_connectionManager->notifyDeviceContentsChanged();
     // Refresh drives to show the uploaded files, then restore the selection to the
     // upload destination (a full refresh otherwise clears it).
     refreshDrives();
@@ -633,7 +645,90 @@ void FileManagerWidget::onDeleteFile()
     }
 
     if (deletedCount > 0) {
+        m_connectionManager->notifyDeviceContentsChanged();
         refreshDrives();
         m_statusLabel->setText(tr("Deleted %1 item(s).").arg(deletedCount));
     }
+}
+
+void FileManagerWidget::onReclaimSsd()
+{
+    RFSV *fs = m_connectionManager->connection()->rfsvHandle();
+    auto *profile = m_connectionManager->activeProfile();
+    if (!fs || !profile) return;
+    if (m_connectionManager->isDeviceBusy()) {
+        QMessageBox::information(this, tr("Reclaim SSD Space"),
+            tr("The device is busy. Wait for the current operation to finish."));
+        return;
+    }
+
+    // An SSD left half-done comes first. It may not even show up as a drive.
+    const auto unfinished =
+        SsdReclaimer::unfinishedJobs(BackupManager::backupRootPath(profile));
+    for (SsdReclaimer::Job job : unfinished) {
+        QMessageBox box(this);
+        box.setIcon(QMessageBox::Warning);
+        box.setWindowTitle(tr("Reclaim SSD Space"));
+        box.setText(tr("An SSD in drive %1: was not completely restored.")
+                        .arg(QLatin1Char(job.drive)));
+        box.setInformativeText(tr("Its files are on this PC in:\n%1\n\nFinish restoring it now? "
+                                  "Choose Forget if you have already dealt with it; "
+                                  "the files on the PC are kept.").arg(job.dir));
+        QPushButton *finish = box.addButton(tr("Finish…"), QMessageBox::AcceptRole);
+        QPushButton *forget = box.addButton(tr("Forget"), QMessageBox::DestructiveRole);
+        QPushButton *later = box.addButton(tr("Another SSD"), QMessageBox::ActionRole);
+        box.addButton(QMessageBox::Cancel);
+        box.setDefaultButton(finish);
+        box.exec();
+        if (box.clickedButton() == finish) {
+            bool touched = false;
+            {
+                SsdReclaimDialog dlg(m_connectionManager, profile, job, this);
+                dlg.exec();
+                touched = dlg.touchedSsd();
+            }
+            if (touched && m_connectionManager->isConnected()) refreshDrives();
+            return;
+        }
+        if (box.clickedButton() == forget) {
+            job.phase = SsdReclaimer::Phase::Done;
+            SsdReclaimer::saveJob(job);
+        } else if (box.clickedButton() != later) {
+            return;
+        }
+    }
+
+    QStringList flash;
+    for (int i = 0; i < m_tree->topLevelItemCount(); ++i) {
+        const QString letter = m_tree->topLevelItem(i)->data(0, Qt::UserRole).toString();
+        Drive info;
+        if (letter.isEmpty()
+            || fs->devinfo(letter.at(0).toLatin1(), info) != RFSV::E_PSI_GEN_NONE) continue;
+        if (info.getMediaType() == MediaType::kFlashDisk) flash.append(letter + QLatin1Char(':'));
+    }
+    if (flash.isEmpty()) {
+        QMessageBox::information(this, tr("Reclaim SSD Space"),
+            tr("No Flash SSD was found. If you have just inserted one, press Refresh first.\n\n"
+               "Other drives reuse the space of deleted files by themselves."));
+        return;
+    }
+
+    QString drive = currentRemoteDir().left(2);
+    if (!flash.contains(drive)) {
+        drive = flash.first();
+        if (flash.size() > 1) {
+            bool ok = false;
+            drive = QInputDialog::getItem(this, tr("Reclaim SSD Space"), tr("Flash SSD:"),
+                                          flash, 0, false, &ok);
+            if (!ok) return;
+        }
+    }
+
+    bool touched = false;
+    {
+        SsdReclaimDialog dlg(m_connectionManager, profile, drive.at(0).toLatin1(), this);
+        dlg.exec();
+        touched = dlg.touchedSsd();
+    }
+    if (touched && m_connectionManager->isConnected()) refreshDrives();
 }

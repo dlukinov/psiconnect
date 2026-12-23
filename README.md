@@ -18,6 +18,7 @@ PsiConnect is a modern Linux replacement for the old PsiWin application: connect
 | iCalendar (.ics) export | ✅ |
 | Backup & restore | ✅ |
 | File Manager (browse, get, put, delete) | ✅ |
+| Reclaim space on Flash SSDs (Series 3 / SIBO) | 🧪 not yet tried on real hardware |
 | Application install (.sis / .app) + local library / store | ✅ |
 | SIBO (Series 3) support | ✅ |
 | EPOC (Series 5 / Revo / netBook) support | ✅ |

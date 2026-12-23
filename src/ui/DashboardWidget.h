@@ -39,6 +39,9 @@ public:
     /** The profile currently highlighted in the dashboard list (nullptr if none). */
     PdaProfile* selectedProfile() const;
 
+protected:
+    void showEvent(QShowEvent *event) override;
+
 signals:
     void connectRequested(PdaProfile *profile, const QString &port);
     void disconnectRequested();
@@ -62,6 +65,8 @@ private slots:
 private:
     void setupUi();
     void fetchDeviceInfo();
+    void markInfoStale();      // the device changed: re-read it when next on screen
+    void refreshIfStale();
     void updateButtons();   // reflect connection + share state on the toggle buttons
 
     ProfileManager    *m_profileManager;
@@ -84,4 +89,5 @@ private:
     DeviceInfoWidget *m_deviceInfoWidget;
     QFutureWatcher<DeviceInfoWidget::DeviceData> *m_infoWatcher;
     int m_infoRetryCount{0};
+    bool m_infoStale{false};
 };

@@ -95,8 +95,8 @@ bool BackupManager::writeMetadata(const QString &backupDir,
 
     QFile f(metadataPath(backupDir));
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
-    f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
-    return true;
+    const QByteArray json = QJsonDocument(obj).toJson(QJsonDocument::Indented);
+    return f.write(json) == json.size() && f.flush();
 }
 
 bool BackupManager::updateSticky(const QString &backupDir, bool sticky)

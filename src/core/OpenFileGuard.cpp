@@ -1,6 +1,7 @@
 #include "OpenFileGuard.h"
 
 #include "PlpConnection.h"
+#include "ui/FileListMessage.h"
 
 #include "rpcs.h"
 #include "rfsv.h"
@@ -8,7 +9,7 @@
 #include <QDebug>
 #include <QEventLoop>
 #include <QMap>
-#include <QMessageBox>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QSet>
 #include <QTimer>
@@ -24,38 +25,47 @@ QString normalizeProcessName(const char *raw)
     return p.trimmed();
 }
 
-QString buildFileList(const QMap<QString, QStringList> &processToFiles)
-{
-    QString text;
-    for (auto it = processToFiles.constBegin(); it != processToFiles.constEnd(); ++it) {
-        text += QStringLiteral("- ") + it.key() + QStringLiteral("\n");
-        const QStringList files = it.value();
-        const int maxLines = 6;
-        for (int i = 0; i < files.size() && i < maxLines; ++i) {
-            text += QStringLiteral("    ") + files.at(i) + QStringLiteral("\n");
-        }
-        if (files.size() > maxLines) {
-            text += QObject::tr("    ... and %1 more\n").arg(files.size() - maxLines);
-        }
-        text += QLatin1Char('\n');
-    }
-    return text;
-}
-
-QString buildConflictText(const QMap<QString, QStringList> &processToFiles)
-{
-    QString text = QObject::tr("The following apps are using files required for "
-                               "this operation:\n\n");
-    text += buildFileList(processToFiles);
-    text += QObject::tr("Close these apps now and continue?");
-    return text;
-}
-
 QString processBaseName(const QString &proc)
 {
     const int idx = proc.indexOf(QStringLiteral(".$"));
     if (idx > 0) return proc.left(idx);
     return proc;
+}
+
+// What to call the owner in the file list: "WORD", not "WORD.$12". When only
+// fuser answered, the "owner" is the document's own path, which names no app.
+QString appLabel(const QString &proc)
+{
+    const QString base = processBaseName(proc).trimmed();
+    if (base.isEmpty() || base.contains(QLatin1Char('\\')) || base.contains(QLatin1Char(':')))
+        return QObject::tr("(unknown app)");
+    return base;
+}
+
+int fileCount(const QMap<QString, QStringList> &processToFiles)
+{
+    int n = 0;
+    for (const QStringList &files : processToFiles) n += files.size();
+    return n;
+}
+
+// The files go in a scrollable list: a whole drive's worth would push a plain
+// message box off the screen.
+void fillFileList(FileListMessage &box, const QMap<QString, QStringList> &processToFiles)
+{
+    box.setColumns({ QObject::tr("File"), QObject::tr("Open in") });
+    for (auto it = processToFiles.constBegin(); it != processToFiles.constEnd(); ++it)
+        for (const QString &file : it.value()) box.addRow({ file, appLabel(it.key()) });
+}
+
+QString appList(const QMap<QString, QStringList> &processToFiles)
+{
+    QStringList apps;
+    for (auto it = processToFiles.constBegin(); it != processToFiles.constEnd(); ++it) {
+        const QString app = appLabel(it.key());
+        if (!apps.contains(app)) apps.append(app);
+    }
+    return apps.join(QStringLiteral(", "));
 }
 
 QString processIdFromPsiProcess(PsiProcess &p)
@@ -85,8 +95,9 @@ QString ownerFromProcessList(processList &running, const QString &path)
     // NAME (e.g. "DATA" for DATA.DBF, "AGENDA" for AGENDA.AGN) is the only clue.
     PsiProcess *looseHit = nullptr;
     for (PsiProcess &proc : running) {
-        const QString args = QString::fromLocal8Bit(proc.getArgs()).toUpper();
-        const QString name = QString::fromLocal8Bit(proc.getName()).trimmed().toUpper();
+        // Device paths are byte-exact Latin-1 throughout, so decode the same way.
+        const QString args = QString::fromLatin1(proc.getArgs()).toUpper();
+        const QString name = QString::fromLatin1(proc.getName()).trimmed().toUpper();
 
         if (!args.isEmpty() && args.contains(upPath)) {   // precise full-path match
             const QString id = processIdFromPsiProcess(proc);
@@ -145,17 +156,6 @@ bool anyTargetRunning(RPCS *rpcs, const QStringList &procs)
             return true;
     }
     return false;
-}
-
-QString buildManualText(const QString &operationName,
-                        const QMap<QString, QStringList> &processToFiles)
-{
-    QString text = QObject::tr("These files are open on the Psion and PsiConnect "
-                               "can't close them automatically:\n\n");
-    text += buildFileList(processToFiles);
-    text += QObject::tr("Close them on the device, then press Retry to continue with %1.")
-                .arg(operationName);
-    return text;
 }
 
 QStringList buildStopCandidates(RPCS *rpcs, const QString &ownerName)
@@ -244,18 +244,20 @@ QStringList stopOwnersAndWait(RPCS *rpcs,
 }
 
 QList<OpenFileConflict> OpenFileGuard::findOpenFiles(PlpConnection *connection,
-                                                     const QStringList &remoteFiles)
+                                                     const QStringList &remoteFiles,
+                                                     const std::function<bool(int)> &progress)
 {
     QList<OpenFileConflict> out;
     if (!connection) return out;
 
     RPCS *rpcs = connection->rpcsHandle();
-    if (!rpcs) return out;
+    RFSV *fs = connection->rfsvHandle();
+    if (!rpcs || !fs) return out;
+    const bool sibo = fs->getProtocolVersion() == 3;
 
     // The running-process list is the reliable way to find a *stoppable* owner:
-    // SIBO fuser (NCP_STOP_FILE) returns the open document path, not a process
-    // name you can pass to stopProgram, so we use fuser only to confirm a file is
-    // open and map it to a real process via this list.
+    // fuser (NCP_STOP_FILE) gives the document, not a process name you can pass
+    // to stopProgram, so the owner is looked up in this list instead.
     processList running;
     const Enum<RFSV::errs> qpErr = rpcs->queryPrograms(running);
     qWarning().noquote() << "[OpenFileGuard] queryPrograms err="
@@ -270,46 +272,68 @@ QList<OpenFileConflict> OpenFileGuard::findOpenFiles(PlpConnection *connection,
     }
 
     QSet<QString> seen;
+    int index = 0;
     for (const QString &path : remoteFiles) {
+        if (progress && !progress(index++)) break;
         if (path.isEmpty()) continue;
         const QString key = path.toUpper();
         if (seen.contains(key)) continue;
         seen.insert(key);
 
-        // Confirm the file is open (NCP_STOP_FILE). Its returned "owner" is the
-        // document path, not a stoppable name, so we don't use it directly.
-        char owner[256] = {0};
-        const QByteArray bytes = path.toLocal8Bit();
-        const Enum<RFSV::errs> fuserErr = rpcs->fuser(bytes.constData(), owner, sizeof(owner));
-        const QString fuserOwner = (fuserErr == RFSV::E_PSI_GEN_NONE)
-                                       ? normalizeProcessName(owner) : QString();
+        const QByteArray bytes = path.toLatin1();
+        QString processName;
+        bool stoppable = false;
 
-        // A clean fuser response means the device reports this file as open.
-        if (fuserErr != RFSV::E_PSI_GEN_NONE) continue;
+        if (sibo) {
+            // SIBO's fuser (NCP_STOP_FILE) answers every file as if it were open,
+            // echoing the name back without its drive letter, so it proves nothing.
+            // Open the file the way a copy reads it instead: shared read-only, which
+            // fails with E_PSI_FILE_LOCKED only while an app holds it open. Reading
+            // writes nothing, not even on a Flash SSD.
+            uint32_t handle = 0;
+            const Enum<RFSV::errs> err =
+                fs->fopen(fs->opMode(RFSV::PSI_O_RDONLY), bytes.constData(), handle);
+            if (err == RFSV::E_PSI_GEN_NONE) {
+                fs->fclose(handle);
+                continue;
+            }
+            // Anything but a lock (the file has gone, say) is for the operation
+            // itself to report.
+            if (err != RFSV::E_PSI_FILE_LOCKED && err != RFSV::E_PSI_GEN_INUSE) continue;
+            processName = ownerFromProcessList(running, path);
+            stoppable = !processName.isEmpty();
+            qWarning().noquote() << "[OpenFileGuard]" << path << "open err="
+                                 << static_cast<int>(err) << "=> processName=" << processName;
+        } else {
+            // EPOC: a clean NCP_STOP_FILE reply means the file is open. Its "owner"
+            // may be the document rather than a stoppable process.
+            char owner[256] = {0};
+            const Enum<RFSV::errs> fuserErr =
+                rpcs->fuser(bytes.constData(), owner, sizeof(owner));
+            if (fuserErr != RFSV::E_PSI_GEN_NONE) continue;
+            const QString fuserOwner = normalizeProcessName(owner);
 
-        // Find the real, stoppable process holding this file.
-        QString processName = ownerFromProcessList(running, path);
-        bool stoppable = !processName.isEmpty();
-        // Only treat fuser's string as stoppable if it names a running process.
-        if (!stoppable && runningHasName(running, fuserOwner)) {
-            processName = fuserOwner;
-            stoppable = true;
+            // Find the real, stoppable process holding this file.
+            processName = ownerFromProcessList(running, path);
+            stoppable = !processName.isEmpty();
+            // Only treat fuser's string as stoppable if it names a running process.
+            if (!stoppable && runningHasName(running, fuserOwner)) {
+                processName = fuserOwner;
+                stoppable = true;
+            }
+            // The device confirmed the lock even if we couldn't map it to something
+            // we can stop. Report it anyway so the caller can make the user close
+            // it — silently dropping it here is what let a backup sail past the
+            // check and then die mid-transfer on E_PSI_FILE_LOCKED.
+            if (processName.isEmpty()) {
+                if (fuserOwner.isEmpty()) continue;   // no evidence at all
+                processName = fuserOwner;
+            }
+            qWarning().noquote() << "[OpenFileGuard]" << path
+                                 << "fuserOwner=" << fuserOwner
+                                 << "=> processName=" << processName
+                                 << "stoppable=" << stoppable;
         }
-        // The device confirmed the lock even if we couldn't map it to something
-        // we can stop (typical on EPOC, where fuser names the open document
-        // rather than a stoppable process). Report it anyway so the caller can
-        // make the user close it — silently dropping it here is what let a
-        // backup sail past the check and then die mid-transfer on E_PSI_FILE_LOCKED.
-        if (processName.isEmpty()) {
-            if (fuserOwner.isEmpty()) continue;   // no evidence at all
-            processName = fuserOwner;
-        }
-
-        qWarning().noquote() << "[OpenFileGuard]" << path
-                             << "fuserErr=" << static_cast<int>(fuserErr)
-                             << "fuserOwner=" << fuserOwner
-                             << "=> processName=" << processName
-                             << "stoppable=" << stoppable;
 
         OpenFileConflict c;
         c.filePath = path;
@@ -339,7 +363,27 @@ bool OpenFileGuard::promptAndClose(QWidget *parent,
     QStringList toCheck = remoteFiles;
 
     forever {
-        const QList<OpenFileConflict> conflicts = findOpenFiles(connection, toCheck);
+        QList<OpenFileConflict> conflicts;
+        if (toCheck.size() > 20) {
+            // A whole drive can take a while over the serial link.
+            QProgressDialog dlg(QObject::tr("Checking for files that are open on the Psion…"),
+                                QObject::tr("Cancel"), 0, toCheck.size(), parent);
+            dlg.setWindowTitle(operationName);
+            dlg.setWindowModality(Qt::WindowModal);
+            dlg.setMinimumDuration(500);
+            bool stopped = false;
+            conflicts = findOpenFiles(connection, toCheck, [&](int i) {
+                dlg.setValue(i);   // runs the event loop, so the link may drop here
+                stopped = dlg.wasCanceled() || connection->rpcsHandle() != rpcs;
+                return !stopped;
+            });
+            if (stopped) {
+                if (errorMessage) *errorMessage = QObject::tr("Operation canceled.");
+                return false;
+            }
+        } else {
+            conflicts = findOpenFiles(connection, toCheck);
+        }
         if (conflicts.isEmpty()) return true;
 
         toCheck.clear();
@@ -353,16 +397,20 @@ bool OpenFileGuard::promptAndClose(QWidget *parent,
         // 1) Close whatever the device will let us stop from here.
         QStringList stopErrors;
         if (!stoppable.isEmpty()) {
-            QMessageBox box(parent);
-            box.setIcon(QMessageBox::Warning);
-            box.setWindowTitle(operationName);
-            box.setText(buildConflictText(stoppable));
+            const int n = fileCount(stoppable);
+            FileListMessage box(QMessageBox::Warning, operationName,
+                QObject::tr("%n file(s) are open on the Psion.", "", n), parent);
+            box.setText(QObject::tr("%1 needs them closed first. They are open in: %2.\n\n"
+                                    "PsiConnect can close these apps for you. An app with "
+                                    "unsaved changes may ask on the Psion whether to save them.")
+                            .arg(operationName, appList(stoppable)));
+            fillFileList(box, stoppable);
             QPushButton *closeBtn = box.addButton(QObject::tr("Close Apps"),
-                                                  QMessageBox::AcceptRole);
+                                                  QDialogButtonBox::AcceptRole);
             QPushButton *skipBtn = skippedFiles
-                ? box.addButton(QObject::tr("Skip These Files"), QMessageBox::DestructiveRole)
+                ? box.addButton(QObject::tr("Skip These Files"), QDialogButtonBox::DestructiveRole)
                 : nullptr;
-            box.addButton(QMessageBox::Cancel);
+            box.addButton(QDialogButtonBox::Cancel);
             box.setDefaultButton(closeBtn);
             box.exec();
 
@@ -372,7 +420,8 @@ bool OpenFileGuard::promptAndClose(QWidget *parent,
             }
             if (box.clickedButton() != closeBtn) {
                 if (errorMessage)
-                    *errorMessage = QObject::tr("Operation canceled because files are open.");
+                    *errorMessage = QObject::tr("Canceled: %n file(s) are open on the Psion.",
+                                                "", n);
                 return false;
             }
             stopErrors = stopOwnersAndWait(rpcs, connection, stoppable, toCheck);
@@ -392,23 +441,25 @@ bool OpenFileGuard::promptAndClose(QWidget *parent,
             stillOpen[c.processName].append(c.filePath);
         }
 
-        QString msg = buildManualText(operationName, stillOpen);
+        const int n = fileCount(stillOpen);
+        FileListMessage box(QMessageBox::Warning, operationName,
+            QObject::tr("%n file(s) are still open on the Psion.", "", n), parent);
+        QString text = QObject::tr("%1 needs them closed first, and PsiConnect couldn't close "
+                                   "the apps that have them open (%2). Close them on the Psion, "
+                                   "then press Retry.")
+                           .arg(operationName, appList(stillOpen));
         if (!stopErrors.isEmpty()) {
-            msg += QObject::tr("\n\nThe device declined to close:\n%1\n"
-                               "If an app is showing a \"Save changes?\" prompt on the "
-                               "Psion, answer it first.")
-                       .arg(stopErrors.join(QStringLiteral("\n")));
+            text += QObject::tr("\n\nThe Psion declined to close: %1. If an app is showing a "
+                                "\"Save changes?\" prompt on the Psion, answer it first.")
+                        .arg(stopErrors.join(QStringLiteral(", ")));
         }
-
-        QMessageBox box(parent);
-        box.setIcon(QMessageBox::Warning);
-        box.setWindowTitle(operationName);
-        box.setText(msg);
-        QPushButton *retryBtn = box.addButton(QMessageBox::Retry);
+        box.setText(text);
+        fillFileList(box, stillOpen);
+        QPushButton *retryBtn = box.addButton(QDialogButtonBox::Retry);
         QPushButton *skipBtn = skippedFiles
-            ? box.addButton(QObject::tr("Skip These Files"), QMessageBox::DestructiveRole)
+            ? box.addButton(QObject::tr("Skip These Files"), QDialogButtonBox::DestructiveRole)
             : nullptr;
-        box.addButton(QMessageBox::Cancel);
+        box.addButton(QDialogButtonBox::Cancel);
         box.setDefaultButton(retryBtn);
         box.exec();
 
@@ -417,9 +468,107 @@ bool OpenFileGuard::promptAndClose(QWidget *parent,
             return true;
         }
         if (box.clickedButton() != retryBtn) {
-            if (errorMessage) *errorMessage = msg;
+            if (errorMessage)
+                *errorMessage = QObject::tr("Canceled: %n file(s) are open on the Psion.", "", n);
             return false;
         }
         // else: loop and re-probe the still-locked files
+    }
+}
+
+namespace {
+
+// The System screen, window server, link servers and so on: stopping one of
+// these from the PC could take the Psion or the link down with it.
+bool isSystemProcess(PsiProcess &p)
+{
+    return QString::fromLatin1(p.getName()).trimmed().startsWith(QLatin1String("SYS$"),
+                                                                 Qt::CaseInsensitive);
+}
+
+}
+
+bool OpenFileGuard::promptCloseDriveUsers(QWidget *parent,
+                                          PlpConnection *connection,
+                                          const QString &operationName,
+                                          char drive)
+{
+    RPCS *rpcs = connection ? connection->rpcsHandle() : nullptr;
+    if (!rpcs) return true;
+    const QChar letter = QLatin1Char(drive);
+
+    forever {
+        processList users;
+        const Enum<RFSV::errs> err = rpcs->queryDrive(drive, users);
+        qWarning().noquote() << "[OpenFileGuard] programs using" << QString(letter) + ':'
+                             << "err=" << static_cast<int>(err)
+                             << "count=" << static_cast<int>(users.size());
+        if (err != RFSV::E_PSI_GEN_NONE || users.empty()) return true;
+
+        QStringList closable;
+        bool system = false;
+        bool ownServer = false;
+        QList<QStringList> rows;
+        for (PsiProcess &p : users) {
+            const QString name = QString::fromLatin1(p.getName()).trimmed();
+            const QString args = QString::fromLatin1(p.getArgs()).trimmed();
+            const QString id = processIdFromPsiProcess(p);
+            qWarning().noquote() << "    " << id << "args='" << args << "'";
+            const bool sys = isSystemProcess(p);
+            system |= sys;
+            ownServer |= name.compare(QLatin1String("SYS$RPCS"), Qt::CaseInsensitive) == 0;
+            if (!sys && !id.isEmpty()) closable.append(id);
+            // The tildes in a SIBO command line are separators (zero bytes).
+            QString shown = args;
+            shown.replace(QLatin1Char('~'), QLatin1Char(' '));
+            rows.append({ name, sys ? QObject::tr("Part of the Psion's system") : QString(),
+                          shown.simplified() });
+        }
+
+        FileListMessage box(QMessageBox::Warning, operationName,
+            QObject::tr("%n program(s) on the Psion are using drive %1:.", "",
+                        static_cast<int>(users.size())).arg(letter),
+            parent);
+        QString text = QObject::tr("The Psion won't format %1: while they have files open "
+                                   "on it.").arg(letter);
+        if (!closable.isEmpty())
+            text += QObject::tr("\n\nPsiConnect can close the apps for you. An app with "
+                                "unsaved changes may ask on the Psion whether to save them.");
+        if (system)
+            text += QObject::tr("\n\nPrograms marked as part of the Psion's system can't be "
+                                "closed from here. They may have loaded something from %1:, "
+                                "such as a font or a keyboard file: set the Psion to stop "
+                                "using it, then press Retry.").arg(letter);
+        if (ownServer)
+            text += QObject::tr("\n\nSYS$RPCS is PsiConnect's own helper on the Psion. It may "
+                                "still hold %1: from an earlier format attempt: disconnect, "
+                                "turn Remote Link off and on again on the Psion, reconnect, "
+                                "and try again.").arg(letter);
+        box.setText(text);
+        box.setColumns({ QObject::tr("Program"), QObject::tr("Note"), QObject::tr("Details") });
+        for (const QStringList &row : qAsConst(rows)) box.addRow(row);
+        QPushButton *closeBtn = closable.isEmpty()
+            ? nullptr : box.addButton(QObject::tr("Close Apps"), QDialogButtonBox::AcceptRole);
+        QPushButton *retryBtn = box.addButton(QDialogButtonBox::Retry);
+        box.addButton(QDialogButtonBox::Cancel);
+        box.setDefaultButton(closeBtn ? closeBtn : retryBtn);
+        box.exec();
+
+        if (closeBtn && box.clickedButton() == closeBtn) {
+            for (const QString &proc : qAsConst(closable)) {
+                const QByteArray bytes = proc.toLatin1();
+                rpcs->stopProgram(bytes.constData());   // a request; checked below
+            }
+            // Stopping is asynchronous: wait until they have gone, or give up and
+            // show whatever is left.
+            for (int waited = 0; waited < 6000 && anyTargetRunning(rpcs, closable);
+                 waited += 300) {
+                QEventLoop loop;
+                QTimer::singleShot(300, &loop, &QEventLoop::quit);
+                loop.exec();
+            }
+            continue;
+        }
+        if (box.clickedButton() != retryBtn) return false;
     }
 }

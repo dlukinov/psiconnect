@@ -12,6 +12,8 @@ set(SOURCES
     core/AppLibrary.cpp
     core/SisMetadata.cpp
     core/BackupManager.cpp
+    core/DeviceManifest.cpp
+    core/SsdReclaimer.cpp
     core/LogBridge.cpp
     core/OpenFileGuard.cpp
     core/InternetShareManager.cpp
@@ -51,6 +53,8 @@ set(SOURCES
     ui/BackupConfigDialog.cpp
     ui/BackupSelectionDialog.cpp
     ui/BackupTransferDialog.cpp
+    ui/SsdReclaimDialog.cpp
+    ui/FileListMessage.cpp
     ui/LogsWidget.cpp
     ui/InternetShareWidget.cpp
     ui/OrganizerWidget.cpp
@@ -72,6 +76,8 @@ set(HEADERS
     core/AppLibrary.h
     core/SisMetadata.h
     core/BackupManager.h
+    core/DeviceManifest.h
+    core/SsdReclaimer.h
     core/LogBridge.h
     core/OpenFileGuard.h
     core/InternetShareManager.h
@@ -111,6 +117,8 @@ set(HEADERS
     ui/BackupConfigDialog.h
     ui/BackupSelectionDialog.h
     ui/BackupTransferDialog.h
+    ui/SsdReclaimDialog.h
+    ui/FileListMessage.h
     ui/LogsWidget.h
     ui/InternetShareWidget.h
     ui/ViewUtils.h
